@@ -115,6 +115,8 @@ export interface PiStatus {
   width: number;
   height: number;
   error: string | null;
+  demo?: boolean;
+  demoLabel?: string;
 }
 
 export interface HealthResponse {

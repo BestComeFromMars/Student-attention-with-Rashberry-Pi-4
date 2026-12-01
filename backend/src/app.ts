@@ -7,6 +7,7 @@ import { PiSource } from './pi-source.js';
 import { HttpError } from './errors.js';
 import type { InferenceEngine } from './types.js';
 import type { PiController } from './pi-controller.js';
+import type { PiDemoController } from './pi-demo.js';
 import { log } from './logger.js';
 import {observationSettingsSchema} from './observation-settings.js';
 import {historyApi} from './history-api.js';
@@ -20,8 +21,9 @@ export interface AppOptions {
   sessions?: Sessions;
   piToken?: string;
   piController?: PiController;
+  piDemo?: PiDemoController;
 }
-export function createApp({ engine, pi = new PiSource(), sessions = new Sessions(), piToken = '', piController,history,playbackDirectory }: AppOptions) {
+export function createApp({ engine, pi = new PiSource(), sessions = new Sessions(), piToken = '', piController, piDemo, history, playbackDirectory }: AppOptions) {
   const app = express();
   app.disable('x-powered-by');
   app.use((_request, response, next) => {
@@ -61,7 +63,7 @@ export function createApp({ engine, pi = new PiSource(), sessions = new Sessions
   app.get('/api/observation-settings',(_request,response)=>response.json(observationSettingsSchema()));
   app.post('/api/sessions',express.json({limit:'16kb'}), (request, response) => {
     if (!engine.ready) throw new HttpError(503, 'AI backend chưa sẵn sàng.');
-    const sessionId = sessions.create(request.body?.settings);
+    const sessionId = sessions.create(request.body?.settings, engine);
     log('NHẬN DIỆN', `Bắt đầu phiên ${sessionId.slice(0, 8)}.`);
     response.status(201).json({ sessionId });
   });
@@ -96,11 +98,44 @@ export function createApp({ engine, pi = new PiSource(), sessions = new Sessions
       throw new HttpError(400,'Thời điểm chụp khung hình không hợp lệ.');
     response.json(await sessions.track(String(request.params.id),request.body,engine,frameId,capturedAt));
   });
+  app.post('/api/sessions/:id/track/pi', async (request, response) => {
+    const id = String(request.params.id);
+    sessions.settings(id);
+    const previousHeader = request.get('X-Previous-Frame');
+    const previousFrame = previousHeader !== undefined && /^\d+$/.test(previousHeader) ? Number(previousHeader) : -1;
+    const waitHeader = request.get('X-Wait-Ms');
+    const waitMs = waitHeader !== undefined && /^\d+$/.test(waitHeader) ? Number(waitHeader) : 0;
+    let frame = pi.snapshot();
+    if (frame.frameId === previousFrame) {
+      if (waitMs > 0) {
+        const abort = new AbortController();
+        request.once('close', () => abort.abort());
+        const next = await pi.waitForFrame(previousFrame, waitMs, abort.signal);
+        if (!next) {
+          if (!response.destroyed) response.status(204).end();
+          return;
+        }
+        frame = next;
+      } else {
+        response.status(204).end();
+        return;
+      }
+    }
+    const trackingImage = await pi.trackingImage(frame);
+    const geometry = await sessions.track(id, trackingImage, engine, frame.frameId, frame.receivedAt);
+    // Length-prefixed metadata followed by the exact JPEG used for geometry.
+    const metadata = Buffer.from(JSON.stringify({...geometry, frameAgeMs:Math.max(0,Date.now()-frame.receivedAt)}));
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(metadata.length);
+    response.type('application/octet-stream').send(Buffer.concat([length, metadata, frame.jpeg]));
+  });
   app.post('/api/sessions/:id/detect/pi', async (request, response) => {
-    const frame=pi.frame();
-    const frameAt=pi.status().receivedAt;
+    const header=request.get('X-Frame-Id');
+    const frameId=header===undefined?undefined:Number(header);
+    if(frameId!==undefined && (!Number.isSafeInteger(frameId)||frameId<0)) throw new HttpError(400,'Frame ID không hợp lệ.');
+    const {jpeg:frame,receivedAt:frameAt}=pi.snapshot(frameId);
     const started=performance.now();
-    const tracks=await sessions.detect(String(request.params.id),frame,engine,'pi');
+    const tracks=await sessions.detect(String(request.params.id),frame,engine,'pi',frameId);
     response.json({ tracks,objects:sessions.objects(String(request.params.id)),memory:sessions.memory(String(request.params.id)),frameAgeMs:Math.max(0,Date.now()-frameAt),processingMs:performance.now()-started });
   });
   const authorizePi: RequestHandler = (request, _response, next) => {
@@ -119,7 +154,10 @@ export function createApp({ engine, pi = new PiSource(), sessions = new Sessions
     }
     response.status(202).json({ accepted: true });
   });
-  app.get('/api/pi/status', (_request, response) => response.json({ ...pi.status(), ...piController?.status() }));
+  app.get('/api/pi/status', (_request, response) => {
+    const controller = piDemo?.active ? piDemo : piController;
+    response.json({ ...pi.status(), ...controller?.status() });
+  });
   app.get('/api/pi/stream', (_request, response) => pi.stream(response));
   app.post('/api/client/events', express.json({ limit: '1kb' }), (request, response) => {
     const origin = request.get('Origin');
@@ -135,7 +173,7 @@ export function createApp({ engine, pi = new PiSource(), sessions = new Sessions
     log(source === 'pi' ? 'WEB / PI' : 'WEBCAM', messages[event], event === 'camera_error' ? 'warn' : 'info', `client:${source}:${event}`);
     response.status(204).end();
   });
-  const localControl: RequestHandler = (request, _response, next) => {
+  const localOriginControl: RequestHandler = (request, _response, next) => {
     const address = request.socket.remoteAddress;
     const origin = request.get('Origin');
     if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(address ?? '') ||
@@ -143,14 +181,35 @@ export function createApp({ engine, pi = new PiSource(), sessions = new Sessions
       request.get('X-Pi-Control') !== '1' || !request.is('application/json')) {
       throw new HttpError(403, 'Chỉ điều khiển Pi từ ứng dụng trên máy này.');
     }
-    if (!piController) throw new HttpError(503, 'Chưa cấu hình kết nối điều khiển Raspberry Pi.');
     next();
   };
+  const localControl: RequestHandler = (request, response, next) => {
+    localOriginControl(request, response, () => {
+      if (!piDemo?.active && !piController) throw new HttpError(503, 'Chưa cấu hình kết nối điều khiển Raspberry Pi.');
+      next();
+    });
+  };
+  if (piDemo) {
+    app.post('/api/pi/demo/start', localOriginControl, express.json({ limit: '4kb' }), async (request, response) => {
+      const body = request.body ?? {};
+      response.status(202).json(await piDemo.startVideo({
+        videoPath: body.videoPath,
+        loop: body.loop,
+        fps: body.fps,
+        label: body.label,
+        autoStart: body.autoStart,
+      }));
+    });
+    app.post('/api/pi/demo/stop', localOriginControl, express.json({ limit: '2kb' }), async (_request, response) => {
+      response.status(202).json(await piDemo.stopVideo());
+    });
+  }
   for (const command of ['start', 'stop', 'shutdown'] as const) {
     const path = command === 'shutdown' ? '/api/pi/shutdown' : '/api/pi/camera/' + command;
     app.post(path, localControl, express.json({ limit: '2kb' }), async (request, response) => {
       if (command === 'shutdown' && request.body?.confirm !== true) throw new HttpError(400, 'Cần xác nhận tắt Raspberry Pi.');
-      response.status(202).json(await piController!.command(command));
+      const controller = piDemo?.active ? piDemo : piController;
+      response.status(202).json(await controller!.command(command));
     });
   }
   app.use((_request, response) => response.status(404).json({ error: 'Không tìm thấy API.' }));

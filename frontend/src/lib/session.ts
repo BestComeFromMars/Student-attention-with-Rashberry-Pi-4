@@ -1,6 +1,6 @@
 import { PI_DEVICE } from './types';
 import type { CameraState, DetectionState, PersonDetector, StudentTrack, PiStatus, TrackedObject } from './types';
-import {AttentionCaptures,captureFace,type AttentionCapture} from './attention-captures';
+import {AttentionCaptures,captureFace,captureBox,type AttentionCapture} from './attention-captures';
 import {DetectionHistory} from './history';
 import {FrameEncoder} from './frame-encoder';
 import {currentGeometry} from './current-geometry';
@@ -112,7 +112,7 @@ export class ObservationSession {
   }
   private beginHistory(){
     if(this.history&&!this.history.getSnapshot().activeId){
-      this.history.begin(this.state.playback?'video':this.state.selectedDevice===PI_DEVICE?'pi':'webcam',this.state.cameraLabel||'Camera');this.newCaptures();
+      this.history.begin(this.state.playback||this.state.selectedDevice==='model-video'?'video':this.state.selectedDevice===PI_DEVICE?'pi':'webcam',this.state.cameraLabel||'Camera');this.newCaptures();
     }
   }
   private capturePortraits(frame:CameraFrame){
@@ -121,7 +121,12 @@ export class ObservationSession {
     const tracks=currentGeometry(this.state.tracks,[],frame).tracks;
     for(const track of tracks){
       if(this.portraitTasks>=40)break;
-      const captureId=store.portraitDue(track,now),box=track.faceBox;if(!captureId||!box)continue;
+      const captureId=store.portraitDue(track,now),box=captureBox(track);if(!captureId||!box)continue;
+      if(box===track.personBox){
+        const photo=captureFace(frame.image,track);
+        if(photo&&store.setPortrait(track,photo,now,wallAt,captureId))this.publish({captures:store.snapshot()});
+        continue;
+      }
       const w=box.width*frame.image.width,h=box.height*frame.image.height;if(Math.min(w,h)<16)continue;
       const side=Math.round(Math.min(frame.image.width,frame.image.height,Math.max(w,h)*1.2));
       const x=Math.round(Math.max(0,Math.min(frame.image.width-side,(box.x+box.width/2)*frame.image.width-side/2)));
@@ -234,6 +239,7 @@ export class ObservationSession {
       const devices = (await this.dependencies.enumerateDevices())
         .filter(device => device.kind === 'videoinput')
         .map(device => ({ deviceId: device.deviceId, label: device.label }));
+      if(this.testVideo)devices.unshift({deviceId:'model-video',label:this.testVideo.label});
       if (this.disposed) return;
       const selectedMissing = this.state.camera === 'off' && this.state.selectedDevice &&
         this.state.selectedDevice !== PI_DEVICE && devices.every(device => device.deviceId) &&
@@ -318,8 +324,45 @@ export class ObservationSession {
     }
   }
 
+  private testVideo?:{source:string;label:string;loop:boolean};
+  async startTestVideo(source:string, label:string, loop:boolean) {
+    const video=this.video;
+    if(!video || this.disposed)return;
+    this.stopCamera();
+    this.testVideo={source,label,loop};
+    const epoch=this.cameraEpoch;
+    this.publish({camera:'requesting',selectedDevice:'model-video',cameraLabel:label,
+      devices:[{deviceId:'model-video',label},...this.state.devices.filter(device=>device.deviceId!=='model-video')]});
+    video.muted=true;
+    video.loop=loop;
+    video.src=source;
+    try {
+      await video.play();
+      if(epoch!==this.cameraEpoch)return;
+      this.publish({camera:'on',resolution:{width:video.videoWidth,height:video.videoHeight},startedAt:Date.now()});
+      video.addEventListener('ended',()=>{if(epoch===this.cameraEpoch)this.stopCamera();},{once:true});
+      await this.startDetection();
+    } catch {
+      if(epoch!==this.cameraEpoch)return;
+      this.stopCamera();
+      this.publish({error:'Không thể phát video kiểm thử.'});
+    }
+  }
+
+  async startPiDemo() {
+    if (this.disposed) return;
+    this.stopCamera(false);
+    this.publish({ selectedDevice: PI_DEVICE, error: null });
+    this.piDetectionWanted = true;
+    await this.startCamera();
+  }
+
   async startCamera() {
     if (this.disposed || this.state.camera !== 'off') return;
+    if(this.state.selectedDevice==='model-video' && this.testVideo){
+      const {source,label,loop}=this.testVideo;
+      return this.startTestVideo(source,label,loop);
+    }
     const request = ++this.cameraEpoch;
     this.publish({ camera: 'requesting', error: null });
     try {
@@ -542,7 +585,8 @@ export class ObservationSession {
     this.playbackRequest?.abort();
     this.playbackRequest = null;
     this.playback = null;
-    if (wasPlayback && this.video?.hasAttribute('src')) {
+    if ((wasPlayback || this.state.selectedDevice==='model-video') && this.video?.hasAttribute('src')) {
+      this.video.loop=false;
       this.video.pause();
       this.video.removeAttribute('src');
       this.video.load();
@@ -550,6 +594,8 @@ export class ObservationSession {
     this.detector?.dispose();
     this.detector = null;
     this.detectorPromise = null;
+    this.portraitEncoder?.dispose();
+    this.portraitEncoder = null;
     this.names.clear();
     this.newCaptures();
     this.samples = [];
@@ -613,6 +659,8 @@ export class ObservationSession {
     this.detector?.dispose();
     this.detector = null;
     this.detectorPromise = null;
+    this.portraitEncoder?.dispose();
+    this.portraitEncoder = null;
     this.names.clear();
     this.newCaptures();this.publish({captures:[],memory:undefined});
     this.samples = [];
@@ -648,7 +696,9 @@ export class ObservationSession {
           piMessage: source.error ?? (source.state === 'waiting_backend' ? 'Đang chờ AI sẵn sàng…' : 'Đang kết nối lại Raspberry Pi…') });
       } else {
         const restored = this.state.camera !== 'on' || previous?.generation !== source.generation;
-        this.publish({ camera: 'on', cameraLabel: 'Raspberry Pi 4', error: null, piMessage: 'Raspberry Pi đang phát hình.',
+        const label = source.demo && source.demoLabel ? `Raspberry Pi 4 · ${source.demoLabel}` : 'Raspberry Pi 4';
+        const message = source.demo ? 'Đang phát video demo qua luồng Raspberry Pi 4.' : 'Raspberry Pi đang phát hình.';
+        this.publish({ camera: 'on', cameraLabel: label, error: null, piMessage: message,
           startedAt: this.state.startedAt ?? Date.now(), resolution: { width: source.width, height: source.height },
           ...(restored ? { piStreamVersion: (this.state.piStreamVersion ?? 0) + 1 } : {}) });
         if (this.piDetectionWanted && this.state.detection !== 'running' && this.state.detection !== 'loading') void this.startDetection();
@@ -669,6 +719,9 @@ export class ObservationSession {
 
   piStreamError() {
     if (!this.piRequested || this.disposed || this.state.selectedDevice!==PI_DEVICE) return;
+    // While PixelPreview owns the live Pi frame loop (/track/pi), a background
+    // MJPEG <img> hiccup must not tear down the active AI detector or reset IDs.
+    if (this.state.detection === 'running' && this.detector?.startTracking) return;
     this.releasePiDetector();
     this.publish({ camera: 'requesting', tracks: [], objects:[], fps: 0, detection: this.piDetectionWanted ? 'paused' : 'idle' });
   }
@@ -796,6 +849,8 @@ export class ObservationSession {
       return;
     }
     this.clearResultFrame();
+    this.portraitEncoder?.dispose();
+    this.portraitEncoder = null;
     this.piDetectionWanted = false;
     this.invalidate();
     this.publish({ detection: this.state.camera === 'on' ? 'paused' : 'idle', fps: 0, tracks: [],objects:[],memory:undefined,frameReady:false,retrying:false });
@@ -872,7 +927,7 @@ export class ObservationSession {
       this.schedule(epoch, 1000 / targetRate);
       return;
     }
-    if(piSource && this.piImage && !this.piImage.naturalWidth){this.schedule(epoch,1000/targetRate);return;}
+    if(piSource && !this.detector.startTracking && this.piImage && !this.piImage.naturalWidth){this.schedule(epoch,1000/targetRate);return;}
     const started = this.dependencies.now();
     const videoTime=this.video?.currentTime;
     let request: Promise<StudentTrack[]> | null = null;
@@ -901,11 +956,12 @@ export class ObservationSession {
     } catch (error) {
       if (this.isCurrent(epoch)) {
         const frameStatus=error instanceof Error&&'status' in error?error.status:undefined;
-        if([408,422,429,500].includes(Number(frameStatus))&&++this.frameFailures<=2){
+        const maxRetries = piSource ? 4 : 2;
+        if([408,422,429,500].includes(Number(frameStatus))&&++this.frameFailures<=maxRetries){
           // A failed request has no new AI decision. Keep the last overlay
           // while retrying; camera playback remains independent throughout.
           this.publish({retrying:true,fps:0});
-          this.schedule(epoch,this.frameFailures*250);
+          this.schedule(epoch,Number(frameStatus)===408&&piSource?80:this.frameFailures*250);
           return;
         }
         const wanted = this.piDetectionWanted;

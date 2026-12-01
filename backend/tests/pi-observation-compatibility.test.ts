@@ -1,13 +1,45 @@
 import {describe,it,expect} from 'vitest';
 import {createServer} from 'node:http';
+import {resolve} from 'node:path';
 import sharp from 'sharp';
 import {createApp} from '../src/app.js';
 import {Sessions} from '../src/sessions.js';
 import {PiSource} from '../src/pi-source.js';
+import {PiDemoController} from '../src/pi-demo.js';
 import {defaultObservationSettings} from '../src/observation-settings.js';
 import type {InferenceEngine} from '../src/types.js';
 
 describe('Pi video protocol with the current observation API',()=>{
+  it('analyzes the exact Pi frame shown even after a newer camera frame arrives',async()=>{
+    const pi=new PiSource(8),sessions=new Sessions(),id=sessions.create();
+    const original=await sharp({create:{width:1280,height:720,channels:3,background:'red'}}).jpeg().toBuffer();
+    const newer=await sharp({create:{width:1280,height:720,channels:3,background:'blue'}}).jpeg().toBuffer();
+    const engine:InferenceEngine={ready:true,close:async()=>{},detect:async()=>[],
+      trackFrame:async(image,context)=>{
+        expect((await sharp(image).metadata()).width).toBe(480);
+        return {frameId:context.frameId,boxes:[],processingMs:0};
+      },
+      detectFrame:async(image,context)=>{
+        expect(context?.frameId).toBe(1);
+        expect(image.equals(original)).toBe(true);
+        return {people:[]};
+      }};
+    const server=createServer(createApp({engine,pi,sessions}));
+    await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));
+    const base='http://127.0.0.1:'+(server.address() as {port:number}).port+'/api/sessions/'+id;
+    try{
+      await pi.update(original);
+      const tracked=await fetch(base+'/track/pi',{method:'POST'});
+      const packet=Buffer.from(await tracked.arrayBuffer()),end=4+packet.readUInt32BE();
+      expect(JSON.parse(packet.subarray(4,end).toString()).frameId).toBe(1);
+      expect(packet.subarray(end).equals(original)).toBe(true);
+      await pi.update(newer);
+      const detect=()=>fetch(base+'/detect/pi',{method:'POST',headers:{'X-Frame-Id':'1'}});
+      expect((await detect()).status).toBe(200);
+      for(let i=0;i<7;i++)await pi.update(newer,true);
+      expect((await detect()).status).toBe(408);
+    }finally{pi.close();server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}
+  });
   it('streams new camera frames and serves health while AI is stalled, then returns all three independent box types',async()=>{
     let finish!:(value:Awaited<ReturnType<NonNullable<InferenceEngine['detectFrame']>>>)=>void;
     let entered!:()=>void;
@@ -88,4 +120,82 @@ describe('Pi video protocol with the current observation API',()=>{
       expect(calls).toBe(5);
     }finally{pi.close();server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}
   });
+  it('long-polls /track/pi via X-Wait-Ms and retains 60 recent Pi frames by default',async()=>{
+    const pi=new PiSource(),sessions=new Sessions(),id=sessions.create();
+    const frameA=await sharp({create:{width:640,height:360,channels:3,background:'#112233'}}).jpeg().toBuffer();
+    const frameB=await sharp({create:{width:640,height:360,channels:3,background:'#445566'}}).jpeg().toBuffer();
+    const engine:InferenceEngine={ready:true,close:async()=>{},detect:async()=>[],
+      trackFrame:async(_img,ctx)=>({frameId:ctx.frameId,boxes:[],processingMs:1}),
+      detectFrame:async()=>({people:[]})};
+    const server=createServer(createApp({engine,pi,sessions}));
+    await new Promise<void>(yes=>server.listen(0,'127.0.0.1',yes));
+    const origin='http://127.0.0.1:'+(server.address() as {port:number}).port;
+    try{
+      await pi.update(frameA,true);
+      const waiting=fetch(`${origin}/api/sessions/${id}/track/pi`,{
+        method:'POST',headers:{'X-Previous-Frame':'1','X-Wait-Ms':'500'},
+      });
+      await new Promise(yes=>setTimeout(yes,40));
+      await pi.update(frameB,true);
+      const res=await waiting;
+      expect(res.status).toBe(200);
+      const packet=Buffer.from(await res.arrayBuffer()),end=4+packet.readUInt32BE();
+      expect(JSON.parse(packet.subarray(4,end).toString()).frameId).toBe(2);
+      // 20 additional frames still leave frame #1 available (default buffer = 60, ~4s at 15 FPS).
+      for(let i=0;i<20;i++)await pi.update(frameB,true);
+      expect((await fetch(`${origin}/api/sessions/${id}/detect/pi`,{method:'POST',headers:{'X-Frame-Id':'1'}})).status).toBe(200);
+    }finally{pi.close();server.closeAllConnections();await new Promise<void>(yes=>server.close(()=>yes()));}
+  });
+  it('feeds a local demo video 1x realtime through PiDemoController and the exact Pi endpoints',async()=>{
+    const pi=new PiSource(),sessions=new Sessions(),id=sessions.create();
+    let suspended=0,resumed=0;
+    const piDemo=new PiDemoController(pi,{
+      ready:()=>true,
+      onActivate:()=>{suspended++;},
+      onDeactivate:()=>{resumed++;},
+    });
+    const engine:InferenceEngine={ready:true,close:async()=>{},detect:async()=>[],
+      trackFrame:async(_img,ctx)=>({frameId:ctx.frameId,boxes:[],processingMs:1}),
+      detectFrame:async(_img,ctx)=>({frameAt:Date.now(),people:[],objects:[],...(ctx?{}:{})})};
+    const server=createServer(createApp({engine,pi,sessions,piDemo}));
+    await new Promise<void>(yes=>server.listen(0,'127.0.0.1',yes));
+    const origin='http://127.0.0.1:'+(server.address() as {port:number}).port;
+    const sampleVideo=resolve(process.cwd(),'tests/videos/class_1.mp4');
+    try{
+      const start=await fetch(origin+'/api/pi/demo/start',{
+        method:'POST',
+        headers:{'Content-Type':'application/json','X-Pi-Control':'1'},
+        body:JSON.stringify({videoPath:sampleVideo,fps:15,loop:true}),
+      });
+      expect(start.status).toBe(202);
+      const startedStatus=await start.json();
+      expect(startedStatus).toMatchObject({deviceOnline:true,state:'streaming',demo:true,demoLabel:'class_1.mp4'});
+      expect(suspended).toBe(1);
+
+      const statusRes=await (await fetch(origin+'/api/pi/status')).json();
+      expect(statusRes).toMatchObject({online:true,deviceOnline:true,state:'streaming',demo:true});
+
+      const tracked=await fetch(`${origin}/api/sessions/${id}/track/pi`,{method:'POST'});
+      expect(tracked.status).toBe(200);
+      const packet=Buffer.from(await tracked.arrayBuffer()),end=4+packet.readUInt32BE();
+      const meta=JSON.parse(packet.subarray(4,end).toString());
+      expect(meta.frameId).toBeGreaterThanOrEqual(1);
+
+      const detected=await fetch(`${origin}/api/sessions/${id}/detect/pi`,{
+        method:'POST',headers:{'X-Frame-Id':String(meta.frameId)},
+      });
+      expect(detected.status).toBe(200);
+
+      const stop=await fetch(origin+'/api/pi/demo/stop',{
+        method:'POST',headers:{'Content-Type':'application/json','X-Pi-Control':'1'},body:'{}',
+      });
+      expect(stop.status).toBe(202);
+      expect(resumed).toBe(1);
+    }finally{
+      await piDemo.close();
+      pi.close();
+      server.closeAllConnections();
+      await new Promise<void>(yes=>server.close(()=>yes()));
+    }
+  },15000);
 });

@@ -12,7 +12,7 @@ PROFILES = {
         'maxDetectEdge': 1280,
         'maxTrackEdge': 480,
         'faceBatchLimit': 8,
-        'faceWorkers': 2,
+        'faceWorkers': 4,
         'peopleIntervalMs': 0,
         'poseIntervalMs': 600,
         'restIntervalMs': 600,
@@ -38,7 +38,7 @@ PROFILES = {
         'maxDetectEdge': 1280,
         'maxTrackEdge': 480,
         'faceBatchLimit': 8,
-        'faceWorkers': 3,
+        'faceWorkers': 6,
         'peopleIntervalMs': 0,
         'poseIntervalMs': 350,
         'restIntervalMs': 350,
@@ -70,7 +70,7 @@ def resolve_profile(mode=None, total_mb=None):
                     pixelHistory=120, lazyOptionalModels=False)
         return full
     if total_mb is None:
-        total_mb = psutil.virtual_memory().total / (1024 ** 2)
+        total_mb = float(os.environ['AI_PROFILE_RAM_MB']) if os.environ.get('AI_PROFILE_RAM_MB') else psutil.virtual_memory().total / (1024 ** 2)
     return dict(PROFILES['lite' if total_mb <= 10752 else 'balanced'])
 
 

@@ -2,7 +2,7 @@ import { spawn, execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { parseEnv } from 'node:util';
-import { root, exists, checkNode, ensurePort, run } from './runtime.mjs';
+import { root, exists, checkNode, ensurePort, findFreePort, run } from './runtime.mjs';
 
 const children = new Set();
 let stopping = false;
@@ -54,16 +54,19 @@ try {
     'backend/.venv', 'backend/models/classroom/installation.json']) if (!await exists(resolve(root, path))) throw new Error('Chưa cài môi trường. Chạy npm run requirement trước.');
   let config = {};
   try { config = parseEnv(await readFile(resolve(root, 'backend/.env'), 'utf8')); } catch {}
-  const port = Number(process.env.PORT || config.PORT || 3001);
+  const preferredPort = Number(process.env.PORT || config.PORT || 3001);
   const host = process.env.HOST || config.HOST || '0.0.0.0';
-  await ensurePort(port, host);
+  const port = process.env.PORT ? (await ensurePort(preferredPort, host), preferredPort) : await findFreePort(preferredPort, host);
+  if (port !== preferredPort) {
+    console.log(`HỆ THỐNG: Cổng ${preferredPort} đang được ứng dụng khác sử dụng; tự động chuyển Backend sang cổng ${port}.`);
+  }
   await ensurePort(3000, 'localhost');
   console.log('HỆ THỐNG: Kiểm tra mô hình và build backend; web/backend sẽ chạy trong cùng terminal.');
   await run(process.execPath, [resolve(root, 'backend/scripts/setup-ai.mjs')], phaseOptions);
   if (!stopping) await run(process.execPath, [resolve(root, 'scripts/build.mjs'), 'backend'], phaseOptions);
   if (!stopping) {
     initialized = true;
-    launch('Backend', ['--env-file-if-exists=.env', 'dist/index.js'], resolve(root, 'backend'));
+    launch('Backend', ['--env-file-if-exists=.env', 'dist/index.js'], resolve(root, 'backend'), { PORT: String(port) });
     const address = ['0.0.0.0', '::'].includes(host) ? '127.0.0.1' : host.includes(':') ? '[' + host + ']' : host;
     launch('Frontend', [resolve(root, 'scripts/web.mjs')], resolve(root, 'frontend'), { BACKEND_URL: 'http://' + address + ':' + port });
     console.log('HỆ THỐNG: Nhấn Ctrl+C một lần để dừng cả frontend và backend.');

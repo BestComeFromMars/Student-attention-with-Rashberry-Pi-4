@@ -8,6 +8,19 @@ const person=(at:number,warning=true):StudentTrack=>({id:'A',displayName:'Học 
   alerts:warning?[{type:'head_turned',label:'Quay lệch hướng lâu',observedAt:at,expiresAt:at+5000,held:false}]:[]});
 afterEach(()=>vi.restoreAllMocks());
 describe('attention face snapshots',()=>{
+  it('crops the whole person for a slump even when their face is hidden',()=>{
+    const drawImage=vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype,'getContext').mockReturnValue({drawImage} as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype,'toDataURL').mockReturnValue('body-photo');
+    const track={...person(1000),faceVisibility:'unavailable' as const,
+      personBox:{x:.1,y:.1,width:.4,height:.7},
+      alerts:[{type:'upper_body_slumped' as const,label:'Slump',observedAt:1000,expiresAt:6000,held:false}]};
+    expect(captureFace(frame,track)).toBe('body-photo');
+    const args=drawImage.mock.calls[0];
+    expect(args[3]).toBeGreaterThan(400);
+    expect(args[4]).toBeGreaterThan(350);
+    expect(Math.max(args[7],args[8])).toBeLessThanOrEqual(480);
+  });
   it('counts episodes rather than repeated frames, changed labels, held labels or temporarily missing faces',()=>{
     const changes=vi.fn(),store=new AttentionCaptures(()=> 'data:image/jpeg;base64,one',changes);
     expect(store.update([person(1000)],frame,1000,10000)[0].count).toBe(1);
@@ -17,7 +30,7 @@ describe('attention face snapshots',()=>{
     store.update([{...person(2500,false),faceVisibility:'unavailable'}],null,2500,11500);
     expect(store.update([person(3000)],frame,3000,12000)[0].count).toBe(1);
     store.update([person(3500,false)],frame,3500,12500);
-    expect(store.update([person(4000)],frame,4000,13000)[0].count).toBe(2);
+    expect(store.update([person(4000)],frame,4000,13000)[0].count).toBe(1);
   });
   it('keeps the original alert portrait during the same warning episode and refreshes only when the behavior changes',()=>{
     let image='first';const changed=vi.fn(),store=new AttentionCaptures(()=>image,changed);
@@ -105,10 +118,10 @@ describe('attention face snapshots',()=>{
     const shifted={...person(1300),personId:8,faceVisibility:'unavailable' as const,faceBox:undefined,
       alerts:[{type:'head_down' as const,label:'Cúi đầu',observedAt:1300,expiresAt:6300,held:false}]};
     const result=store.update([shifted],null,1300,10300)[0];
-    expect(result.captureId).toBe(initial.captureId);
+    expect(result.captureId).not.toBe(initial.captureId);
     expect(result.labels).toEqual(['Cúi đầu']);
     expect(result.personId).toBe(8);
-    expect(result.count).toBe(2);
+    expect(result.count).toBe(1);
   });
   it('clears images without recreating a still-continuous warning, and fully resets between sessions',()=>{
     const store=new AttentionCaptures(()=> 'data:image/jpeg;base64,test');store.update([person(1000)],frame,1000);

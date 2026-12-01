@@ -70,7 +70,7 @@ export class DetectionHistory {
     const update:Update={captureId:entry.captureId,trackId:entry.id,displayName:entry.displayName,labels,
       count:entry.count,firstAt:entry.firstAt,lastAt:entry.lastAt,revision:entry.revision,
       photo:entry.photo,photoAt:entry.photoAt,photoBeforeAlert:entry.photoBeforeAlert};
-    const old=job.run.captures.find(c=>c.captureId===update.captureId||c.trackId===update.trackId);
+    const old=job.run.captures.find(c=>c.captureId===update.captureId);
     const sameCapture=!old||old.captureId===update.captureId;
     const previous=job.pending.get(update.captureId);
     if(previous&&previous.revision>update.revision)return;
@@ -95,7 +95,7 @@ export class DetectionHistory {
   }
   private refreshJob(job:Job){
     if(job.dropped)return;
-    job.run={...job.run,captures:[...job.run.captures].sort((a,b)=>b.lastAt-a.lastAt),peopleCount:job.run.captures.length,
+    job.run={...job.run,captures:[...job.run.captures].sort((a,b)=>b.lastAt-a.lastAt),peopleCount:new Set(job.run.captures.map(c=>c.trackId)).size,
       eventCount:job.run.captures.reduce((n,c)=>n+c.count,0)};
     if(job.run.date===this.state.date)this.publish({runs:[job.run,...this.state.runs.filter(r=>r.id!==job.run.id)].sort((a,b)=>b.startedAt-a.startedAt),
       ...(this.state.selectedId===job.run.id?{detail:job.run}:{})},true);

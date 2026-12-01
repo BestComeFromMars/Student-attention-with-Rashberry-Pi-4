@@ -67,6 +67,7 @@ export async function createDetector(source = ''): Promise<PersonDetector> {
   let bitmap:ImageBitmap|null=null;
   let pixels:PixelCamera|null=null;
   let pixelSequence=0;
+  let lastPiFrame:number|undefined;
   let captureVersion=0;
   const capture=(source:CanvasImageSource,width:number,height:number)=>{
     const at=performance.now(),version=captureVersion;
@@ -109,8 +110,8 @@ export async function createDetector(source = ''): Promise<PersonDetector> {
     try{encoder=new FrameEncoder();}catch{/* unsupported worker/CSP: use canvas */}
   }
   return {
-    async startTracking(video,image,present){
-      pixels?.stop();pixels=new PixelCamera(async()=>'/api/sessions/'+(await session).id,source===PI_DEVICE?null:video,source===PI_DEVICE?image:null,present,()=>++pixelSequence);
+    async startTracking(video,_image,present){
+      pixels?.stop();pixels=new PixelCamera(async()=>'/api/sessions/'+(await session).id,source===PI_DEVICE?null:video,source===PI_DEVICE,present,()=>++pixelSequence);
       await pixels.start();
     },
     stopTracking(){pixels?.stop();pixels=null;},
@@ -126,16 +127,24 @@ export async function createDetector(source = ''): Promise<PersonDetector> {
         await readResponse(await fetch('/api/sessions/'+id+'/settings',{method:'PUT',
           headers:{'Content-Type':'application/json'},body:JSON.stringify(settings),signal:AbortSignal.any([abort.signal,AbortSignal.timeout(10000)])}));
         context.configuration=configuration;
+        lastPiFrame=undefined;
       }
       let image: Blob | undefined;
       let geometryFrameId:number|undefined;
       let frameTime = performance.now();
       frameAvailable=false;
-      currentObjects=[];
       const displayed=source===PI_DEVICE?imageSource:video;
       const width=displayed instanceof HTMLImageElement?displayed.naturalWidth:video?.videoWidth;
       const height=displayed instanceof HTMLImageElement?displayed.naturalHeight:video?.videoHeight;
-      if (source !== PI_DEVICE || displayed) {
+      if (source===PI_DEVICE && pixels) {
+        const frame=await pixels.frameReference();
+        if(performance.now()-frame.at>4500)throw Object.assign(new Error('Khung hình Pi đã cũ.'),{status:408});
+        if(frame.id===lastPiFrame){
+          return previousTracks.map(track=>({...track,frameTime:currentFrameTime}));
+        }
+        geometryFrameId=frame.id;
+        frameTime=frame.at;
+      } else if (source !== PI_DEVICE || displayed) {
         if (!displayed || !width || !height) throw new Error('Camera chưa có khung hình.');
         const requested=Number(import.meta.env.VITE_CAMERA_WIDTH||getRuntimeProfileHints().maxDetectEdge||1920);
         const configuredEdge=Number.isFinite(requested)?Math.max(1280,Math.min(3840,requested)):1920;
@@ -183,11 +192,14 @@ export async function createDetector(source = ''): Promise<PersonDetector> {
         }
         }finally{snapshot?.image.close();}
       }
-      const responsePromise = fetch('/api/sessions/' + id + '/detect' + (source === PI_DEVICE && !image ? '/pi' : ''), {
-        method: 'POST', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(90000)]),
-        ...(image ? { body: image, headers: { 'Content-Type': 'image/jpeg',...(geometryFrameId===undefined?{}:{'X-Frame-Id':String(geometryFrameId)}) } } : {}),
+      const path='/api/sessions/'+id+'/detect'+(source===PI_DEVICE && !image?'/pi':'');
+      const headers:Record<string,string>={};
+      if(image)headers['Content-Type']='image/jpeg';
+      if(geometryFrameId!==undefined)headers['X-Frame-Id']=String(geometryFrameId);
+      const response=await fetch(path,{
+        method:'POST',signal:AbortSignal.any([abort.signal,AbortSignal.timeout(90000)]),
+        headers,body:image,
       });
-      const response=await responsePromise;
       const data = await readResponse<unknown>(response);
       if (!record(data) || !Array.isArray(data.tracks) || !data.tracks.every(validTrack) ||
         new Set(data.tracks.map(track => track.id)).size !== data.tracks.length) invalidPayload();
@@ -211,6 +223,7 @@ export async function createDetector(source = ''): Promise<PersonDetector> {
         ? received-Math.min(5000,data.frameAgeMs) : frameTime;
       currentFrameTime=measuredAt;
       previousTracks=data.tracks;
+      if(source===PI_DEVICE)lastPiFrame=geometryFrameId;
       currentObjects=(data.objects as TrackedObject[]|undefined)??data.tracks.flatMap(track=>(track.objects??[]).map((object,index)=>({...object,
         id:`${track.id}-${object.kind}-${index}`,trackedAt:object.observedAt,trackingState:'detected' as const,ownerId:track.id})));
       return data.tracks.map(track => ({ ...track, frameTime:measuredAt }));
@@ -225,6 +238,7 @@ export async function createDetector(source = ''): Promise<PersonDetector> {
       return true;
     },
     reset() {
+      lastPiFrame=undefined;
       currentMemory=undefined;
       if (closed) return;
       const previous = session;

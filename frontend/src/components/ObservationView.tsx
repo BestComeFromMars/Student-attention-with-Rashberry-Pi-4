@@ -1,3 +1,4 @@
+import {useState} from 'react';
 import {Camera,LoaderCircle,Maximize2,Minimize2} from 'lucide-react';
 import type {SessionSnapshot,ObservationSession} from '../lib/session';
 import {PI_DEVICE} from '../lib/types';
@@ -15,6 +16,7 @@ export default function ObservationView({state,session}:{state:SessionSnapshot;s
   const live=useLiveOverlays(state.tracks,state.objects??[],state.detection==='running');
   const tracks=state.playback?state.tracks:live.tracks;
   const stage=useElementSize<HTMLDivElement>(),camera=useCameraExpansion();
+  const [pixelReady,setPixelReady]=useState(false);
   const cameraOn=state.camera==='on',aspect=state.resolution?state.resolution.width/state.resolution.height:16/9;
   const viewportWidth=stage.width>0&&stage.height>0?Math.floor(Math.min(stage.width,stage.height*aspect)):0;
   const viewportHeight=viewportWidth>0?Math.floor(viewportWidth/aspect):0;
@@ -32,11 +34,11 @@ export default function ObservationView({state,session}:{state:SessionSnapshot;s
         </div></div></div>
       {cameraOn&&state.detection==='running'&&state.memory?.limited&&<div className="memory-notice" role="status"><strong>Không đủ RAM để nhận diện.</strong> Vẫn tiếp tục xử lý tối đa {state.memory.limit} người; tự tăng lại khi đủ RAM.</div>}
       <div className="camera-stage" ref={stage.ref} data-active={cameraOn}><div className="video-viewport" style={viewportWidth>0?{width:viewportWidth,height:viewportHeight}:{aspectRatio:aspect,width:'100%'}}>
-        <CameraPreview session={session} on={cameraOn} pi={piSource} version={state.piStreamVersion} playback={state.playback}/>
+        <CameraPreview session={session} on={cameraOn} pi={piSource} version={state.piStreamVersion} playback={state.playback} streamPaused={piSource&&state.detection==='running'&&pixelReady}/>
         {cameraOn&&state.playbackOverlay&&state.resolution&&<PlaybackOverlay session={session}
           width={state.resolution.width} height={state.resolution.height}/>}
         <canvas ref={session.attachResultCanvas} className="analysis-frame" hidden aria-hidden="true"/>
-        {cameraOn&&!state.playback&&state.detection==='running'&&<PixelPreview session={session} scope={nextScope}/>}
+        {cameraOn&&!state.playback&&state.detection==='running'&&<PixelPreview session={session} scope={nextScope} onReady={setPixelReady}/>}
         {!cameraOn&&<div className="camera-empty"><span className="empty-camera-icon"><Camera size={40} strokeWidth={1.5}/></span>
           <h2>{state.playback?'Đang mở video':state.camera==='requesting'?'Đang kết nối camera':'Camera chưa bật'}</h2>
           {!state.playback&&<p>{piSource?state.piMessage??'Kết nối nguồn hình từ Raspberry Pi 4.':'Bật camera để bắt đầu quan sát lớp học.'}</p>}</div>}

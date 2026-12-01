@@ -1,4 +1,5 @@
 """YOLO11 ONNX decoding using OpenCV DNN or ONNX Runtime without importing torch."""
+from pathlib import Path
 from types import SimpleNamespace
 import cv2
 import numpy as np
@@ -7,7 +8,7 @@ from light_results import NumpyBoxes, NumpyKeypoints
 
 class OpenCVYOLO:
     def __init__(self,path,pose=False):
-        self.net=cv2.dnn.readNetFromONNX(str(path))
+        self.net=cv2.dnn.readNetFromONNX(np.frombuffer(Path(path).read_bytes(),np.uint8))
         # Winograd keeps expanded convolution buffers for all three networks.
         # Direct convolutions leave room for the camera and face landmarks on CPU.
         self.net.enableWinograd(False)

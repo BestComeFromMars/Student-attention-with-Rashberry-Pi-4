@@ -18,7 +18,8 @@ export function usePiStatus() {
         const value = await response.json();
         if (!stopped) setPi(previous => {
           if (typeof value?.deviceOnline !== 'boolean') return null;
-          return previous && previous.deviceOnline === value.deviceOnline && previous.state === value.state && previous.error === value.error
+          return previous && previous.deviceOnline === value.deviceOnline && previous.state === value.state &&
+            previous.error === value.error && previous.demo === value.demo && previous.demoLabel === value.demoLabel
             ? previous : value;
         });
       } catch {

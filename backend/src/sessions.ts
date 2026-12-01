@@ -11,16 +11,28 @@ interface Session { tracker: StudentTracker; attention: AttentionEvaluator; obje
 export class Sessions {
   private sessions = new Map<string, Session>();
   constructor(private readonly now:()=>number=()=>Date.now()) {}
-  create(configuration?:unknown) {
+  create(configuration?:unknown, engine?:InferenceEngine) {
     const settings=configuration===undefined?defaultObservationSettings():parseObservationSettings(configuration);
     const now = this.now();
-    for (const [id, session] of this.sessions) {
-      if (!session.busy && now - session.lastUsed > 30 * 60 * 1000) this.sessions.delete(id);
-    }
+    this.sweepIdle(now, engine);
     if (this.sessions.size >= 100) throw new HttpError(429, 'Đã đạt giới hạn phiên. Đóng các phiên cũ rồi thử lại.');
     const id = randomUUID();
     this.sessions.set(id, { tracker: new StudentTracker(), attention: new AttentionEvaluator(settings), objects:[], lastUsed: now, busy: false,engineId:id,settings,presentation:new BoxPresentation() });
     return id;
+  }
+  sweepIdle(now = this.now(), engine?: InferenceEngine, maxIdleMs = 5 * 60 * 1000) {
+    for (const [id, session] of this.sessions) {
+      if (!session.busy && now - session.lastUsed > maxIdleMs) {
+        this.sessions.delete(id);
+        engine?.release?.(session.engineId);
+      }
+    }
+  }
+  close(engine?: InferenceEngine) {
+    for (const [id, session] of this.sessions) {
+      this.sessions.delete(id);
+      engine?.release?.(session.engineId);
+    }
   }
   delete(id: string,engine?:InferenceEngine) {
     const session=this.sessions.get(id);
@@ -78,7 +90,9 @@ export class Sessions {
       if (this.sessions.get(id) !== session) throw new HttpError(410, 'Kết quả thuộc phiên đã kết thúc.');
       session.lastUsed = this.now();
       session.memory=result.memory;
-      const tracks = session.attention.evaluate(session.tracker.update(result.people, session.lastUsed), session.lastUsed);
+      const evalNow = result.frameAt !== undefined && Math.abs(session.lastUsed - result.frameAt) <= 10000
+        ? result.frameAt : session.lastUsed;
+      const tracks = session.attention.evaluate(session.tracker.update(result.people, evalNow), evalNow);
       const objects = !session.settings.objectsEnabled ? [] : result.objects ?? tracks.flatMap(track=>(track.objects??[]).map((object,index)=>({...object,
         id:`${track.id}-${object.kind}-${index}`,trackedAt:object.observedAt,trackingState:'detected' as const,ownerGeometryId:track.geometryId,ownerPersonId:track.personId,ownerId:track.id})));
       session.objects=objects.filter(object=>Number.isFinite(object.trackedAt)&&

@@ -246,7 +246,7 @@ class PixelTracking:
                     track['box'] = moved
                     track['failed'] = 0
                 # No indefinite frozen boxes, and AI evidence cannot live forever.
-                if track['failed'] > 3 or now-track['confirmedAt'] > 2.0:
+                if track['failed'] > 3 or now-track['confirmedAt'] > 3.0:
                     del self.boxes[key]
             self.points, self.ids = nxt[good], self.ids[good]
         self.gray = gray
@@ -268,38 +268,74 @@ class PixelTracking:
 
 
 def main():
+    import gc
+    import os
+    import threading
+    import psutil
+
     camera_cpu(geometry=True)
+    parent_pid = os.getppid()
+    stopping = False
+
+    def watch_parent():
+        while not stopping:
+            time.sleep(2.0)
+            if stopping or parent_pid <= 1:
+                break
+            try:
+                if not psutil.pid_exists(parent_pid) or psutil.Process(parent_pid).status() == psutil.STATUS_ZOMBIE:
+                    os._exit(0)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                os._exit(0)
+
+    threading.Thread(target=watch_parent, daemon=True, name='pixel-parent-watchdog').start()
     sessions = {}
     print(json.dumps(dict(type='ready')), flush=True)
-    for line in sys.stdin:
-        request = {}
-        try:
-            request = json.loads(line)
-            session = request['session']
-            if request['type'] == 'release':
-                sessions.pop(session, None)
-                continue
-            state = sessions.setdefault(session, PixelTracking())
-            if request['type'] == 'seed':
-                state.seed(request['seeds'], prune=bool(request.get('prune')))
-                continue
-            if request['frameId']<=state.frame_id:
-                # Parallel HTTP requests can reach the server out of order.
-                # A late pixel packet is discarded, never rewinds any tracker.
-                print(json.dumps(dict(id=request['id'],frameId=request['frameId'],boxes=[],
-                    processingMs=0,discarded=True)),flush=True)
-                continue
-            started = time.perf_counter()
-            jpeg = np.frombuffer(base64.b64decode(request['image'], validate=True), np.uint8)
-            frame = cv2.imdecode(jpeg, cv2.IMREAD_COLOR)
-            if frame is None or max(frame.shape[:2]) > 960:
-                raise ValueError('Invalid tracking image')
-            captured_at=request.get('capturedAt')
-            boxes = state.update(frame, request['frameId'],None if captured_at is None else captured_at/1000)
-            print(json.dumps(dict(id=request['id'], frameId=request['frameId'], boxes=boxes,
-                processingMs=(time.perf_counter()-started)*1000)), flush=True)
-        except Exception as error:
-            print(json.dumps(dict(id=request.get('id'), error=str(error))), flush=True)
+    try:
+        for line in sys.stdin:
+            request = {}
+            try:
+                request = json.loads(line)
+                session = request['session']
+                if request['type'] == 'release':
+                    closed = sessions.pop(session, None)
+                    if closed is not None:
+                        closed.history.clear()
+                        closed.boxes.clear()
+                        closed.gray = None
+                        if not sessions:
+                            gc.collect()
+                    continue
+                state = sessions.setdefault(session, PixelTracking())
+                if request['type'] == 'seed':
+                    state.seed(request['seeds'], prune=bool(request.get('prune')))
+                    continue
+                if request['frameId']<=state.frame_id:
+                    # Parallel HTTP requests can reach the server out of order.
+                    # A late pixel packet is discarded, never rewinds any tracker.
+                    print(json.dumps(dict(id=request['id'],frameId=request['frameId'],boxes=[],
+                        processingMs=0,discarded=True)),flush=True)
+                    continue
+                started = time.perf_counter()
+                jpeg = np.frombuffer(base64.b64decode(request['image'], validate=True), np.uint8)
+                frame = cv2.imdecode(jpeg, cv2.IMREAD_COLOR)
+                if frame is None or max(frame.shape[:2]) > 960:
+                    raise ValueError('Invalid tracking image')
+                captured_at=request.get('capturedAt')
+                boxes = state.update(frame, request['frameId'],None if captured_at is None else captured_at/1000)
+                now_m = state.clock()
+                for stale_sid in [sid for sid, tracker in sessions.items() if tracker.updated_at is not None and now_m - tracker.updated_at > 120.0]:
+                    dropped = sessions.pop(stale_sid, None)
+                    if dropped is not None:
+                        dropped.history.clear()
+                        dropped.boxes.clear()
+                        dropped.gray = None
+                print(json.dumps(dict(id=request['id'], frameId=request['frameId'], boxes=boxes,
+                    processingMs=(time.perf_counter()-started)*1000)), flush=True)
+            except Exception as error:
+                print(json.dumps(dict(id=request.get('id'), error=str(error))), flush=True)
+    finally:
+        stopping = True
 
 
 if __name__ == '__main__':

@@ -12,6 +12,9 @@ export default function HistoryPanel({state,session,history,inert=false}:{state:
   const active=saved.selectedId===saved.activeId?new Set(state.tracks.filter(t=>t.status==='visible'&&t.attention==='needs_attention').map(t=>t.id)):new Set<string>();
   const editable=(capture:HistoryCapture)=>saved.selectedId===saved.activeId&&(state.captures??[]).some(c=>c.captureId===capture.captureId);
   const captures=saved.detail?.captures??[];
+  const people=Array.from(new Set(captures.map(capture=>capture.trackId))).map(trackId=>({
+    trackId,events:captures.filter(capture=>capture.trackId===trackId)
+  }));
   const dayActive=saved.runs.some(r=>r.id===saved.activeId);
   return <section className="attention-panel" aria-label="Danh sách cần chú ý" inert={inert}>
     <div className="history-date"><label><CalendarDays size={16}/><span>Ngày</span>
@@ -37,7 +40,10 @@ export default function HistoryPanel({state,session,history,inert=false}:{state:
             title={run.id===saved.activeId?'Kết thúc lần đang ghi trước khi xóa':'Xóa lần nhận diện và ảnh'} onClick={()=>{if(window.confirm(`Xóa Lần ${run.number} ngày ${dayLabel(run.date)} và ảnh đã lưu?`))void history.removeRun(run.id);}}><Trash2 size={14}/></button></div>
         {saved.selectedId===run.id&&<div className="history-run-content">{saved.loading?<p className="history-loading">Đang tải…</p>:
           !captures.length?<div className="history-no-alert"><ScanFace size={24}/><p>Chưa có cảnh báo trong lần này.</p></div>:
-          <ul className="attention-list" aria-label={`Người đã ghi nhận trong Lần ${run.number}`}>{captures.map(capture=><li className="attention-card" key={capture.captureId} data-capture-id={capture.trackId}>
+          <ul className="attention-list" aria-label={`Người đã ghi nhận trong Lần ${run.number}`}>{people.map(person=><li key={person.trackId} className="history-person">
+            <details><summary className="history-person-toggle"><strong>{person.events[0].displayName}</strong>
+              <span>{person.events.reduce((count,event)=>count+event.count,0)} đợt nhận dạng</span><ChevronDown size={16}/></summary>
+            <ul className="history-person-events">{person.events.map(capture=><li className="attention-card" key={capture.captureId} data-capture-id={capture.trackId}>
             <div className="attention-portrait history-photo">{capture.photoUrl?<img src={capture.photoUrl} alt={`Ảnh ${capture.displayName} khi ghi nhận cảnh báo`}/>:
               <div className="attention-no-face"><ScanFace size={26}/><span>Chưa có ảnh</span></div>}<span className="attention-person-id">{capture.trackId}</span></div>
             <div className="attention-details"><div className="attention-person-title">{editing===capture.captureId?
@@ -49,10 +55,10 @@ export default function HistoryPanel({state,session,history,inert=false}:{state:
               <ul className="attention-reasons">{capture.labels.map(label=><li key={label}>{label}</li>)}</ul>
               <p className="attention-time"><time dateTime={new Date(capture.lastAt).toISOString()}>{time(capture.lastAt)}</time> · {capture.count} đợt cảnh báo</p>
               {capture.photoBeforeAlert&&<p className="attention-photo-note">Ảnh trước cảnh báo{capture.photoAt?' · '+time(capture.photoAt):''}</p>}
-            </div></li>)}</ul>}</div>}
+            </div></li>)}</ul></details></li>)}</ul>}</div>}
       </section>)}
     </div>
     {saved.savingError&&<p className="history-error" role="status">{saved.savingError}</p>}
-    <p className="attention-footnote">Lưu trên máy này. Mỗi học sinh chỉ lưu ảnh và biểu hiện mất tập trung gần nhất trong mỗi lần nhận diện.</p>
+    <p className="attention-footnote">Mở từng người để xem các đợt nhận dạng và ảnh đã lưu.</p>
   </section>;
 }

@@ -81,7 +81,7 @@ export class FacialBehavior {
       } else this.reset();
       return this.last;
     }
-    if (this.lastAt !== null && (at < this.lastAt || at - this.lastAt > 2000)) this.reset();
+    if (this.lastAt !== null && (at < this.lastAt || at - this.lastAt > 2600)) this.reset();
     if (at === this.lastAt) return this.last;
     this.lastAt = at;
     const eyesValid=valid&&observation.eyeValid!==false;
@@ -127,8 +127,9 @@ export class FacialBehavior {
     const sustainedYawn=this.yawnSince!==null&&at-this.yawnSince>=this.thresholds.yawnMs;
 
     let talking: Cues['talking'] = { state: 'unavailable', durationMs: 0 };
+    const minSpeechPx = observation.mouthSource === 'profile_roi' ? 24 : 28;
     const speechImage=observation.quality?.usable!==false&&
-      (observation.facePixels===undefined||Number.isFinite(observation.facePixels)&&observation.facePixels>=18);
+      (observation.facePixels===undefined||Number.isFinite(observation.facePixels)&&observation.facePixels>=minSpeechPx);
     if ((mouthKnown || jawKnown)&&speechImage) {
       if (this.mouthSource !== observation.mouthSource) this.clearSpeech();
       this.mouthSource = observation.mouthSource;

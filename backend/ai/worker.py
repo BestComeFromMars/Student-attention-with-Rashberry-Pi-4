@@ -22,7 +22,7 @@ from geometry import FaceGeometry
 from memory_budget import MemoryBudget, select_people
 from object_tracking import ObjectVisualTracker
 from perception_process import PerceptionProcess as Perception
-from person_tracking import PersonDetector, PersonTracking, merge_rest_bodies
+from person_tracking import PersonDetector, PersonTracking, attach_faces, merge_rest_bodies
 from runtime_profile import resolve_profile, default_features
 from visual_tracking import FaceVisualTracker
 
@@ -72,6 +72,24 @@ def main():
     private_mb = 0.0
     memory_budget = MemoryBudget()
     tier1_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='tier1-geom')
+    parent_pid = os.getppid()
+    worker_stopping = False
+
+    def watch_parent():
+        while not worker_stopping:
+            time.sleep(2.0)
+            if worker_stopping or parent_pid <= 1:
+                break
+            try:
+                if not psutil.pid_exists(parent_pid) or psutil.Process(parent_pid).status() == psutil.STATUS_ZOMBIE:
+                    analysis.close()
+                    os._exit(0)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                analysis.close()
+                os._exit(0)
+
+    import threading
+    threading.Thread(target=watch_parent, daemon=True, name='parent-watchdog').start()
 
     send({
         "type": "ready",
@@ -127,7 +145,9 @@ def main():
                         closed["geometry"].close()
                         closed['objects'].close()
                         closed['persons'].close()
+                        closed.clear()
                     analysis.release(session)
+                    gc.collect()
                     continue
 
                 started = time.perf_counter()
@@ -176,7 +196,7 @@ def main():
                 state['frameIds'] = frame_ids = {k: v for k, v in frame_ids.items() if at - k <= 6000}
                 state["seen"] = at
 
-                # Read latest non-blocking Tier-2 behavior labels (never blocks Tier-1 geometry).
+                # Read latest non-blocking Tier-2 behavior labels for FaceGeometry confirmation.
                 observations = analysis.snapshot(session)
 
                 # TIER 1: Run Person Detection (YOLO11n + ByteTrack) and Face Detection
@@ -186,6 +206,13 @@ def main():
                 faces = state['geometry'].update(frame, at, state['persons'].tracks, observations)
                 bodies = body_future.result()
                 body_tracking_ms = round((time.perf_counter() - body_started) * 1000, 2)
+
+                # Link faces only via already-verified preferred person ownership so
+                # adjacent students in dense rows never swap StudentSession caches.
+                preferred_map = getattr(state['persons'], 'preferred', None) or {}
+                for f in faces:
+                    if f.get('personId') is None and f['id'] in preferred_map:
+                        f['personId'] = preferred_map[f['id']]
 
                 tracked_objects = (
                     state['objects'].update(frame, at, analysis.object_hints(session))
@@ -200,6 +227,11 @@ def main():
                     state['objects'].remember_source(frame, at)
                 if wait_for_faces:
                     observations = analysis.wait_for_faces(session, at)
+                else:
+                    # Re-read Tier-2 snapshot AFTER Tier-1 finishes so results completed
+                    # during the 300-700ms Tier-1 pass are never artificially stale.
+                    observations = analysis.snapshot(session)
+                person_observations = analysis.person_snapshot(session) if hasattr(analysis, 'person_snapshot') else {}
 
                 # Attach latest Tier-2 posture/desk-rest/action metadata to Tier-1 bodies.
                 body_metadata = {b['id']: b for b in analysis.body_hints(session)}
@@ -319,13 +351,18 @@ def main():
                     },
                 })
 
+                swept = False
                 for key in list(sessions):
                     if at - sessions[key]["seen"] > 120000:
                         sessions[key]["geometry"].close()
                         sessions[key]['objects'].close()
                         sessions[key]['persons'].close()
+                        sessions[key].clear()
                         del sessions[key]
                         analysis.release(key)
+                        swept = True
+                if swept:
+                    gc.collect()
             except Exception as error:
                 if isinstance(error, MemoryError) or any(
                     term in str(error).lower()
@@ -344,6 +381,7 @@ def main():
                 else:
                     send({"id": message.get("id") if isinstance(message, dict) else None, "error": str(error)})
     finally:
+        worker_stopping = True
         tier1_pool.shutdown(wait=True, cancel_futures=True)
         for state in sessions.values():
             state["geometry"].close()

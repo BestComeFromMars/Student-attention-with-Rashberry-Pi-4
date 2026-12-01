@@ -3,17 +3,33 @@ import sharp from 'sharp';
 import { HttpError } from './errors.js';
 import { log } from './logger.js';
 
+export interface PiFrame {
+  frameId: number;
+  jpeg: Buffer;
+  receivedAt: number;
+  trackingJpeg?: Promise<Buffer>;
+}
+
 export class PiSource {
   private jpeg: Buffer | null = null;
+  // Only compressed JPEGs are retained. Geometry and AI refer to the same camera frame.
+  private recent = new Map<number, PiFrame>();
   private receivedAt = 0;
   private width = 0;
   private height = 0;
   private viewers = new Map<Response, { blocked: boolean; pending: boolean; onDrain: () => void }>();
+  private waiters = new Set<() => void>();
   private revision = 0;
   private updateSequence = 0;
   private publishedSequence = 0;
+  constructor(private readonly maxRecent = 60) {}
   status() {
-    return { online: this.jpeg !== null && Date.now() - this.receivedAt < 5000, width: this.width, height: this.height, receivedAt: this.receivedAt };
+    const fresh = this.jpeg !== null && Date.now() - this.receivedAt < 5000;
+    if (!fresh && this.jpeg !== null && Date.now() - this.receivedAt >= 10000 && this.viewers.size === 0) {
+      this.recent.clear();
+      this.jpeg = null;
+    }
+    return { online: fresh, width: this.width, height: this.height, receivedAt: this.receivedAt };
   }
   async update(jpeg: Buffer, decoded = false) {
     const revision = this.revision;
@@ -31,12 +47,61 @@ export class PiSource {
     this.jpeg = jpeg;
     this.width = metadata.width;
     this.height = metadata.height;
-    this.receivedAt = Date.now();
+    // Keep capture timestamps strictly nondecreasing so NTP clock steps never
+    // trigger a tracker rejection on the pixel geometry path.
+    this.receivedAt = Math.max(this.receivedAt, Date.now());
+    this.recent.set(sequence, {frameId:sequence, jpeg, receivedAt:this.receivedAt});
+    while (this.recent.size > this.maxRecent) this.recent.delete(this.recent.keys().next().value!);
+    this.wakeWaiters();
     for (const viewer of this.viewers.keys()) this.writeFrame(viewer);
   }
   frame() {
     if (!this.status().online || !this.jpeg) throw new HttpError(503, 'Raspberry Pi chưa kết nối hoặc đã mất nguồn hình.');
     return this.jpeg;
+  }
+  snapshot(frameId = this.publishedSequence): PiFrame {
+    this.frame();
+    const frame = this.recent.get(frameId);
+    if (!frame) throw new HttpError(408, 'Khung hình Pi đã hết hạn.');
+    return frame;
+  }
+  trackingImage(frame: PiFrame): Promise<Buffer> {
+    if (!frame.trackingJpeg) {
+      frame.trackingJpeg = sharp(frame.jpeg).resize({
+        width: 480, height: 480, fit: 'inside', withoutEnlargement: true,
+      }).jpeg({ quality: 72 }).toBuffer();
+      void frame.trackingJpeg.catch(() => { frame.trackingJpeg = undefined; });
+    }
+    return frame.trackingJpeg;
+  }
+  async waitForFrame(previousFrameId: number, waitMs: number, signal?: AbortSignal): Promise<PiFrame | null> {
+    const current = this.snapshot();
+    if (current.frameId !== previousFrameId) return current;
+    const bounded = Math.min(1000, Math.max(0, Math.floor(waitMs)));
+    if (bounded <= 0 || signal?.aborted) return null;
+    const revision = this.revision;
+    await new Promise<void>(resolve => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.waiters.delete(finish);
+        signal?.removeEventListener('abort', finish);
+        resolve();
+      };
+      const timer = setTimeout(finish, bounded);
+      this.waiters.add(finish);
+      signal?.addEventListener('abort', finish, { once: true });
+      if (this.publishedSequence !== previousFrameId || this.revision !== revision) finish();
+    });
+    if (signal?.aborted || this.revision !== revision || !this.status().online) return null;
+    const next = this.recent.get(this.publishedSequence);
+    return next && next.frameId !== previousFrameId ? next : null;
+  }
+  private wakeWaiters() {
+    if (!this.waiters.size) return;
+    for (const wake of [...this.waiters]) wake();
   }
   stream(response: Response) {
     this.frame();
@@ -75,8 +140,10 @@ export class PiSource {
   }
   close() {
     ++this.revision;
+    this.wakeWaiters();
     for (const [viewer, state] of this.viewers) { viewer.off('drain', state.onDrain); viewer.end(); }
     this.viewers.clear();
+    this.recent.clear();
     this.jpeg = null;
     this.receivedAt = this.width = this.height = 0;
   }

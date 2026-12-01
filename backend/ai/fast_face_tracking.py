@@ -48,8 +48,8 @@ class FastFaceTracking:
         self.strong=strong
         quick_path=Path(model_path).with_name('scrfd_500m.onnx')
         self.quick=SCRFD(quick_path) if strong is not None and quick_path.is_file() else None
-        self.model=cv2.FaceDetectorYN.create(str(Path(model_path).with_name('face_detection_yunet_2023mar.onnx')),
-                                            '',(320,320),.85,.3,1000)
+        yunet_bytes=np.frombuffer(Path(model_path).with_name('face_detection_yunet_2023mar.onnx').read_bytes(),np.uint8)
+        self.model=cv2.FaceDetectorYN.create('onnx',yunet_bytes,np.empty(0,np.uint8),(320,320),.85,.3,1000)
 
     def detect(self,frame,tracks,angle=0):
         h,w=frame.shape[:2]

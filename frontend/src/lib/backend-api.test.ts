@@ -277,6 +277,20 @@ describe('frontend to backend transport', () => {
     expect(HTMLCanvasElement.prototype.getContext).not.toHaveBeenCalled();
     detector.dispose();
   });
+  it('sends the displayed Pi frame ID once without uploading image data',async()=>{
+    const image=document.createElement('img');
+    const detector=await createDetector('raspberry-pi');
+    vi.spyOn(PixelCamera.prototype,'start').mockResolvedValue();
+    vi.spyOn(PixelCamera.prototype,'frameReference').mockResolvedValue({id:27,at:performance.now()});
+    await detector.startTracking!(null,image,()=>{});
+    await detector.detect(null,image);
+    await detector.detect(null,image);
+    const requests=vi.mocked(fetch).mock.calls.filter(([path])=>String(path).endsWith('/detect/pi'));
+    expect(requests).toHaveLength(1);
+    expect(requests[0][1]?.headers).toEqual({'X-Frame-Id':'27'});
+    expect(requests[0][1]?.body).toBeUndefined();
+    detector.dispose();
+  });
   it('preserves a held alert independently of the current clear signal', async () => {
     const detector = await createDetector('raspberry-pi');
     const alert = { type: 'laptop', label: 'Tương tác laptop', observedAt: 1500, expiresAt: 6500, held: true };

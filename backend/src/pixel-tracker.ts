@@ -41,7 +41,13 @@ export function createPixelTracker(python:string,backend:string,env:NodeJS.Proce
     release(session:string){write({type:'release',session});},
     async close(){
       if(closed)return;closed=true;fail(new HttpError(503,'Backend đang dừng.'));lines.close();child.stdin.end();
-      await new Promise<void>(yes=>{const timer=setTimeout(()=>{child.kill();yes();},2000);
+      const killTree=()=>{
+        if(process.platform==='win32'&&child.pid){
+          try{spawn('taskkill',['/PID',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});}catch{}
+        }
+        child.kill();
+      };
+      await new Promise<void>(yes=>{const timer=setTimeout(()=>{killTree();yes();},2000);
         child.once('exit',()=>{clearTimeout(timer);yes();});if(child.exitCode!==null){clearTimeout(timer);yes();}});
     },
   };

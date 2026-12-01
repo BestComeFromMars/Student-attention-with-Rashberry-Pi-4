@@ -446,3 +446,10 @@ body { overflow: hidden; }
   /* Keep the requested connection indicator moving, at a gentler speed. */
   .camera-toggle>.spin { animation: spin 2s linear infinite !important; }
 }
+.history-person-toggle {display:flex;align-items:center;gap:10px;padding:12px;cursor:pointer;list-style:none;}
+.history-person-toggle::-webkit-details-marker {display:none;}
+.history-person-toggle strong {flex:1;}
+.history-person-toggle span {font-size:12px;color:var(--text-muted,#64748b);}
+.history-person details[open]>.history-person-toggle svg {transform:rotate(180deg);}
+.history-person-events {list-style:none;margin:0;padding:0;}
+.history-person-events .history-photo img {object-fit:contain;}

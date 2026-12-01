@@ -72,8 +72,9 @@ class VerifiedFaceDetector:
     """
     def __init__(self, model_path):
         from pathlib import Path
-        self.yunet = cv2.FaceDetectorYN.create(str(Path(model_path).with_name('face_detection_yunet_2023mar.onnx')),
-                                             '', (320, 320), .65, .3, 5000)
+        yunet_bytes = np.frombuffer(Path(model_path).with_name('face_detection_yunet_2023mar.onnx').read_bytes(), np.uint8)
+        self.yunet = cv2.FaceDetectorYN.create('onnx', yunet_bytes, np.empty(0, np.uint8),
+                                             (320, 320), .65, .3, 5000)
         self.scrfd = SCRFD(model_path)
         self.model_name = Path(model_path).stem.upper().replace('_', '-')
         self.strong_model = Path(model_path).name in ('scrfd_10g.onnx', 'scrfd_2.5g.onnx')

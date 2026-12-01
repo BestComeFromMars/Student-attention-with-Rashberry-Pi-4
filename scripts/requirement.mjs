@@ -1,6 +1,26 @@
 import { copyFile, mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { resolve, relative, isAbsolute } from 'node:path';
-import { root, npm, exists, checkNode, ensurePython, ensurePort, run } from './runtime.mjs';
+import { root, npm, exists, checkNode, ensurePython, run } from './runtime.mjs';
+
+async function ensureNotRunning() {
+  const ports = new Set([3001, 3002]);
+  try {
+    const info = JSON.parse(await readFile(resolve(root, '.runtime/backend.json'), 'utf8'));
+    if (Number.isInteger(info?.port)) ports.add(info.port);
+  } catch { /* No active runtime marker. */ }
+  for (const port of ports) {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/api/health`, { signal: AbortSignal.timeout(800) });
+      if (!response.ok) continue;
+      const body = await response.json().catch(() => null);
+      if (body?.detector === 'classroom') {
+        throw new Error(`StudentAttention đang chạy tại cổng ${port}. Hãy nhấn Ctrl+C dừng ứng dụng trước khi cài đặt lại.`);
+      }
+    } catch (error) {
+      if (error?.message?.startsWith('StudentAttention đang chạy')) throw error;
+    }
+  }
+}
 
 try {
   checkNode();
@@ -18,7 +38,7 @@ try {
     });
     console.log('Môi trường đã sẵn sàng. Chạy npm start tại thư mục gốc.');
   } else {
-    for (const [port, host] of [[3000, 'localhost'], [3001, '0.0.0.0']]) await ensurePort(port, host);
+    await ensureNotRunning();
     console.log('[1/5] Kiểm tra Python 64-bit; tự tải nếu máy chưa có bản phù hợp.');
     await ensurePython();
     console.log('[2/5] Cài đúng thư viện Node theo package-lock.json.');

@@ -218,6 +218,34 @@ class FaceMeasurementTests(unittest.TestCase):
             self.assertNotIn('refinement', observation)
 
 
+    def test_scheduler_only_reserves_free_slots_across_camera_sessions(self):
+        for slots in (4, 6):
+            with self.subTest(slots=slots):
+                engine = Perception.__new__(Perception)
+                engine.lock = threading.Lock()
+                engine.stop = threading.Event()
+                engine.face_event = threading.Event()
+                engine.face_workers = slots
+                engine.active_face_jobs = 1
+                engine.sessions = {
+                    camera: dict(personLatest={i: None for i in range(10)},
+                                 personLastAt={i: i * 2 + offset for i in range(10)})
+                    for offset, camera in enumerate(('pi', 'usb'))
+                }
+                submitted = []
+
+                def reserve(fn, camera, state, face_id):
+                    submitted.append((camera, face_id))
+                    engine.stop.set()
+
+                engine.face_pool = SimpleNamespace(submit=reserve)
+                engine.face_event.set()
+                engine._loop()
+                self.assertEqual(submitted, [
+                    (('pi', 'usb')[i % 2], i // 2) for i in range(slots - 1)
+                ])
+                self.assertEqual(engine.active_face_jobs, slots)
+
     def test_per_person_latest_only_skips_stale_frames_and_publishes_independently(self):
         from concurrent.futures import ThreadPoolExecutor
         engine = Perception.__new__(Perception)
@@ -230,6 +258,8 @@ class FaceMeasurementTests(unittest.TestCase):
         engine.sessions = {}
         engine.latest = {}; engine.scene_latest = {}; engine.pose_latest = {}; engine.rest_latest = {}
         engine.results = {}; engine.scene_results = {}; engine.timings = {}
+        engine.active_face_jobs = 0
+        engine.face_workers = 2
         engine.face_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='test-face')
 
         seen = {1: [], 2: []}

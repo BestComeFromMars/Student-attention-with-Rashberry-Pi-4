@@ -1,7 +1,8 @@
 import type {BehaviorSignal,BodyPose,ObservationCalibration,DeskRestObservation} from './types.js';
 import {defaultObservationSettings,type ObservationSettings} from './observation-settings.js';
 
-const GAP=2000;
+const GAP=2600;
+const PERSON_CORROBORATION_GAP=2000;
 type Point={x:number;y:number};
 type Features={mode:'hips'|'elbows';at:number;widthRatio:number;heightRatio:number;tilt:number;slope:number;headLow:boolean|null;headDeep?:boolean};
 export interface PostureInput {
@@ -12,7 +13,7 @@ export interface PostureInput {
   deskRest?:DeskRestObservation;
 }
 const finite=(n:unknown):n is number=>typeof n==='number'&&Number.isFinite(n);
-const fresh=(at:number,now:number)=>finite(at)&&0<=now-at&&now-at<=GAP;
+const fresh=(at:number,now:number,gap=GAP)=>finite(at)&&0<=now-at&&now-at<=gap;
 const middle=(a:Point,b:Point):Point=>({x:(a.x+b.x)/2,y:(a.y+b.y)/2});
 const distance=(a:Point,b:Point)=>Math.hypot(a.x-b.x,a.y-b.y);
 
@@ -54,8 +55,9 @@ export class PostureBehavior {
   private elbows:{at:number;point:Point}[]=[];
   private lastElbowAt=-Infinity;
   private frontalShoulderRatio:number|null=null;
-  private readonly cameraYaw:number;
+  private cameraYaw:number;
   constructor(private readonly startedAt:number,cameraYaw=0,private readonly thresholds:ObservationSettings['thresholds']=defaultObservationSettings().thresholds){this.cameraYaw=finite(cameraYaw)&&Math.abs(cameraYaw)<=90?cameraYaw:0;}
+  setCameraYaw(cameraYaw:number){if(finite(cameraYaw)&&Math.abs(cameraYaw)<=90)this.cameraYaw=cameraYaw;}
 
   private features(pose:BodyPose|undefined,now:number):Features|null {
     if(!pose||!fresh(pose.observedAt,now)||!finite(pose.confidence)||pose.confidence<.25||pose.confidence>1||
@@ -179,7 +181,7 @@ export class PostureBehavior {
     const trackedPerson=rest&&finite(rest.personConfirmedAt)&&finite(rest.trackedBodyAt)&&
       rest.personConfirmedAt<=rest.trackedBodyAt&&rest.trackedBodyAt===rest.observedAt&&fresh(rest.trackedBodyAt,restImageAt);
     const restKnown=rest&&fresh(restImageAt,now)&&fresh(rest.observedAt,restImageAt)&&
-      (fresh(rest.personObservedAt??rest.observedAt,restImageAt)||trackedPerson)&&
+      (fresh(rest.personObservedAt??rest.observedAt,restImageAt,PERSON_CORROBORATION_GAP)||trackedPerson)&&
       finite(rest.confidence)&&rest.confidence>=0&&rest.confidence<=1&&finite(rest.personConfidence)&&rest.personConfidence>=0&&rest.personConfidence<=1;
     // Folded people can have a weak general-person score even when two models
     // repeatedly agree on their body. Keep that raw score; use the explicit

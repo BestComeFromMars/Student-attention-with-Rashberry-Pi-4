@@ -15,12 +15,36 @@ export function checkNode() {
   const [major, minor] = process.versions.node.split('.').map(Number);
   if (major < 22 || major === 22 && minor < 19) throw new Error('Cần Node.js từ 22.19.0. Tải tại https://nodejs.org/en/download');
 }
-export async function ensurePort(port, host = '127.0.0.1') {
-  const probe = createServer();
-  await new Promise((yes, no) => {
-    probe.once('error', () => no(new Error(`Cổng ${port} đang được sử dụng. Dừng frontend/backend cũ trước khi tiếp tục.`)));
-    probe.listen(port, host, () => probe.close(yes));
+function probeOnce(port, host) {
+  return new Promise((yes, no) => {
+    const probe = createServer();
+    probe.once('error', no);
+    probe.listen({ port, host, exclusive: true }, () => probe.close(yes));
   });
+}
+export async function ensurePort(port, host = '127.0.0.1') {
+  try {
+    await probeOnce(port, '127.0.0.1');
+    if (host === 'localhost') {
+      await probeOnce(port, '::1').catch(err => { if (err?.code !== 'EAFNOSUPPORT' && err?.code !== 'EADDRNOTAVAIL') throw err; });
+    } else if (host && host !== '127.0.0.1') {
+      await probeOnce(port, host);
+    }
+  } catch {
+    throw new Error(`Cổng ${port} đang được sử dụng. Dừng frontend/backend cũ trước khi tiếp tục.`);
+  }
+}
+export async function findFreePort(preferred, host = '0.0.0.0', tries = 10) {
+  for (let offset = 0; offset < tries; offset++) {
+    const candidate = preferred + offset;
+    try {
+      await ensurePort(candidate, host);
+      return candidate;
+    } catch {
+      // Try next candidate port.
+    }
+  }
+  throw new Error(`Không tìm được cổng trống từ ${preferred} đến ${preferred + tries - 1}.`);
 }
 export async function run(command, args, options = {}) {
   const { onChild, ...spawnOptions } = options;
@@ -66,7 +90,8 @@ export async function ensurePython({ forceManaged = false } = {}) {
     if (bytes.length !== model.bytes || createHash('sha256').update(bytes).digest('hex') !== model.sha256) throw new Error('Checksum Python không khớp.');
     const path = resolve(directory, 'python.tar.gz');
     await writeFile(path, bytes);
-    await run('tar', ['-xzf', path, '-C', directory]);
+    // Relative archive name with Unicode cwd avoids Windows bsdtar narrow-argv failure on Vietnamese paths.
+    await run('tar', ['-xzf', 'python.tar.gz'], { cwd: directory });
   }
   console.log('Tạo môi trường AI riêng; không thay Python hoặc PATH của máy.');
   // setup-ai bootstraps its own pinned pip wheel inside this isolated venv.

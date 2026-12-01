@@ -17,6 +17,7 @@ export default function CameraControls({ state, session, aiReady, pi }: {
   const running = state.detection === 'running';
   const loading = state.detection === 'loading';
   const piFound = Boolean(pi?.deviceOnline && !['shutting_down', 'offline'].includes(pi.state));
+  const piDemoMode = Boolean(pi?.demo);
   const cameraLabel = requesting ? 'Hủy kết nối' : state.playback ? 'Tắt video' : cameraOn ? 'Tắt camera' : 'Bật camera';
   const detectionLabel = state.playback ? running ? 'Tạm dừng video' : loading ? 'Đang mở video…' :
     state.playbackEnded ? 'Phát lại video' : 'Tiếp tục video' : running ? 'Tạm dừng nhận diện' : loading ? 'Đang kết nối…'
@@ -31,6 +32,7 @@ export default function CameraControls({ state, session, aiReady, pi }: {
     ?remaining!==undefined&&remaining>0?`Đang tắt Raspberry Pi — chờ ${remaining} giây để an toàn rút điện`
       :shutdownSafe?'Raspberry Pi đã tắt hoàn toàn — an toàn rút điện'
       :'Đang kiểm tra trạng thái tắt của Raspberry Pi'
+    :piDemoMode?'Đang chạy video demo qua luồng Pi (không tắt nguồn Pi thật)'
     :piFound?'Tắt hoàn toàn Raspberry Pi; cần rút/cắm nguồn để bật lại':'Chưa tìm thấy Raspberry Pi';
 
   return <nav className="camera-controls" aria-label="Điều khiển camera">
@@ -58,7 +60,7 @@ export default function CameraControls({ state, session, aiReady, pi }: {
     </button>
     <DetectionSettings/>
     <button className={'control-button button-outline pi-power ' + (powerText ? 'pi-power-countdown ' : 'pi-power-icon ') + (shutdownSafe ? 'pi-power-safe' : '')}
-      disabled={!piFound || Boolean(state.piShuttingDown)}
+      disabled={!piFound || piDemoMode || Boolean(state.piShuttingDown)}
       aria-label={powerAriaLabel}
       title={powerTitle}
       onClick={() => {

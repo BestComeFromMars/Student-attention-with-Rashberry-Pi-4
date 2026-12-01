@@ -9,12 +9,12 @@ export interface CameraFrame extends GeometryFrame {image:ImageBitmap;capturedAt
  * Four bounded requests hide transport jitter; semantic work never joins them.
  */
 export class PixelCamera {
-  private encoder=new FrameEncoder();
+  private encoder:FrameEncoder|null=null;
   private active=true;
   private presented=0;
   private inFlight=0;
   private failures=0;
-  private imageSurface:HTMLCanvasElement|null=null;
+
   private latest:{image:ImageBitmap;id:number;at:number}|null=null;
   private callback=0;
   private raf=0;
@@ -22,10 +22,10 @@ export class PixelCamera {
   private resolveReady!:(ready:boolean)=>void;
   private ready=new Promise<boolean>(resolve=>{this.resolveReady=resolve;});
   constructor(private endpoint:()=>Promise<string>,private video:HTMLVideoElement|null,
-    private image:HTMLImageElement|null,private present:(frame:CameraFrame|null)=>void,
+    private pi:boolean|null,private present:(frame:CameraFrame|null)=>void,
     private nextFrame:()=>number){}
 
-  async snapshot(){
+  private async latestFrame(){
     let timer:ReturnType<typeof setTimeout>|undefined;
     try{
       const ready=await Promise.race([this.ready,new Promise<false>(resolve=>{timer=setTimeout(()=>resolve(false),2000);})]);
@@ -33,11 +33,33 @@ export class PixelCamera {
     }finally{clearTimeout(timer);}
     const slot=this.latest;
     if(!slot)throw new Error('Chưa có khung hình để phân tích.');
+    return slot;
+  }
+
+  async frameReference(){
+    const {id,at}=await this.latestFrame();
+    return {id,at};
+  }
+
+  async snapshot(){
+    const slot=await this.latestFrame();
     const image=await createImageBitmap(slot.image);
     return {image,id:slot.id,at:slot.at};
   }
 
   async start(){
+    if(this.pi){
+      await this.capturePi();
+      const loopPi=async()=>{
+        while(this.active){
+          const ok=await this.capturePi();
+          if(!this.active)break;
+          if(!ok)await new Promise<void>(resolve=>setTimeout(resolve,120));
+        }
+      };
+      void loopPi();
+      return;
+    }
     await this.capture();
     const next=()=>{
       if(!this.active)return;
@@ -49,29 +71,22 @@ export class PixelCamera {
   }
 
   private async capture(){
-    const source=this.image??this.video;
-    const width=this.image?.naturalWidth??this.video?.videoWidth;
-    const height=this.image?.naturalHeight??this.video?.videoHeight;
+    if(this.pi){
+      await this.capturePi();
+      return;
+    }
+    const source=this.video;
+    const width=source?.videoWidth,height=source?.videoHeight;
     if(!this.active||this.inFlight>=4||!source||!width||!height)return;
     this.inFlight++;
-    const frameId=this.nextFrame(),capturedAt=performance.now(),mediaTime=this.video?.currentTime??0;
+    const frameId=this.nextFrame(),capturedAt=performance.now(),mediaTime=source.currentTime;
     let bitmap:ImageBitmap|null=null;
     try{
-      if(this.image){
-        // Snapshot the committed paint surface of a streaming multipart MJPEG
-        // <img> synchronously so async createImageBitmap never tears mid-chunk.
-        const surface=this.imageSurface??(this.imageSurface=document.createElement('canvas'));
-        if(surface.width!==width||surface.height!==height){surface.width=width;surface.height=height;}
-        const context=surface.getContext('2d',{alpha:false});
-        if(!context)return;
-        context.drawImage(this.image,0,0,width,height);
-        bitmap=await createImageBitmap(surface);
-      }else{
-        bitmap=await createImageBitmap(source);
-      }
+      bitmap=await createImageBitmap(source);
       if(!this.active){bitmap.close();return;}
       const trackEdge=getRuntimeProfileHints().maxTrackEdge||640;
       const scale=Math.min(1,trackEdge/Math.max(width,height));
+      this.encoder??=new FrameEncoder();
       const encoded=await this.encoder.encode(bitmap,Math.round(width*scale),Math.round(height*scale));
       encoded.bitmap.close();
       const endpoint=await this.endpoint();
@@ -95,11 +110,44 @@ export class PixelCamera {
     }finally{this.inFlight--;}
   }
 
+  private async capturePi():Promise<boolean>{
+    if(!this.active || this.inFlight)return true;
+    this.inFlight++;
+    let bitmap:ImageBitmap|null=null;
+    try{
+      const response=await fetch((await this.endpoint())+'/track/pi',{
+        method:'POST',headers:{'X-Previous-Frame':String(this.presented),'X-Wait-Ms':'400'},
+        signal:AbortSignal.any([this.controller.signal,AbortSignal.timeout(4000)])});
+      if(response.status===204)return true;
+      if(!response.ok)throw new Error('Pi geometry unavailable');
+      const packet=await response.arrayBuffer();
+      const end=4+new DataView(packet).getUint32(0);
+      if(end>=packet.byteLength)throw new Error('Incomplete Pi frame');
+      const result=JSON.parse(new TextDecoder().decode(new Uint8Array(packet,4,end-4))) as GeometryFrame & {frameAgeMs:number};
+      if(result.discarded || result.frameId<=this.presented)return true;
+      const capturedAt=performance.now()-result.frameAgeMs;
+      bitmap=await createImageBitmap(new Blob([new Uint8Array(packet,end)],{type:'image/jpeg'}));
+      if(!this.active)return true;
+      const previous=this.latest;
+      this.latest={image:bitmap,id:result.frameId,at:capturedAt};
+      this.presented=result.frameId;
+      this.resolveReady(true);
+      this.failures=0;
+      this.present({...result,image:bitmap,capturedAt,mediaTime:0});
+      previous?.image.close();
+      bitmap=null;
+      return true;
+    }catch{
+      if(this.active && ++this.failures>=3)this.present(null);
+      return false;
+    }finally{bitmap?.close();this.inFlight--;}
+  }
+
   stop(){
     if(!this.active)return;this.active=false;this.controller.abort();this.resolveReady(false);
     if(this.callback)this.video?.cancelVideoFrameCallback(this.callback);
-    cancelAnimationFrame(this.raf);this.encoder.dispose();this.latest?.image.close();this.latest=null;
-    if(this.imageSurface){this.imageSurface.width=this.imageSurface.height=0;this.imageSurface=null;}
+    cancelAnimationFrame(this.raf);this.encoder?.dispose();this.latest?.image.close();this.latest=null;
+
     this.present(null);
   }
 }

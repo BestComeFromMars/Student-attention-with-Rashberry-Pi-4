@@ -28,6 +28,7 @@ from action_recognition import ActionRecognizer
 from object_scene import SceneObjects
 from memory_budget import MemoryBudget,select_people
 from runtime_profile import resolve_profile, default_features, merge_features
+from student_sessions import StudentSessionRegistry, student_key_for
 
 FACE_OVAL = [10,338,297,332,284,251,389,356,454,323,361,288,397,365,379,378,400,377,152,148,176,149,150,136,172,58,132,93,234,127,162,21,54,103,67,109]
 LEFT_EYE, RIGHT_EYE = [33,160,158,133,153,144], [362,385,387,263,373,380]
@@ -112,6 +113,7 @@ class Perception:
         self.scene_boxes = {}
         self.scene_objects = {}
         self.results = {}
+        self.person_results = {}
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.face_event = threading.Event()
@@ -120,6 +122,7 @@ class Perception:
         self.version = 0
         self.face_local = threading.local()
         self._face_models = []
+        self.active_face_jobs = 0
         self.face_workers = max(1, min(6, int(os.environ.get('AI_FACE_WORKERS', str(self.profile_cfg.get('faceWorkers', 2))))))
         self.face_pool = ThreadPoolExecutor(max_workers=self.face_workers, thread_name_prefix='face-person')
         self.face_error = None
@@ -170,8 +173,12 @@ class Perception:
     def _create_face_landmarker(self):
         vision = mp.tasks.vision
         options = mp.tasks.BaseOptions
+        task_bytes = getattr(self, '_face_task_bytes', None)
+        if task_bytes is None:
+            task_bytes = (self.models / 'face_landmarker.task').read_bytes()
+            self._face_task_bytes = task_bytes
         return vision.FaceLandmarker.create_from_options(vision.FaceLandmarkerOptions(
-            base_options=options(model_asset_path=str(self.models/"face_landmarker.task")),
+            base_options=options(model_asset_buffer=task_bytes),
             running_mode=vision.RunningMode.IMAGE, num_faces=1,
             min_face_detection_confidence=.2, min_face_presence_confidence=.3,
             output_face_blendshapes=True, output_facial_transformation_matrixes=True))
@@ -211,8 +218,9 @@ class Perception:
             if self.hands is None:
                 vision = mp.tasks.vision
                 options = mp.tasks.BaseOptions
+                hand_bytes = (self.models / 'hand_landmarker.task').read_bytes()
                 self.hands = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
-                    base_options=options(model_asset_path=str(self.models/"hand_landmarker.task")),
+                    base_options=options(model_asset_buffer=hand_bytes),
                     running_mode=vision.RunningMode.IMAGE, num_hands=2,
                     min_hand_detection_confidence=.35, min_hand_presence_confidence=.35))
             return self.hands
@@ -304,28 +312,25 @@ class Perception:
             if need_face:
                 self.latest[session] = (frame, faces, at, state)
                 alive = {face['id'] for face in faces}
-                person_latest = state.setdefault('personLatest', {})
-                person_last_at = state.setdefault('personLastAt', {})
-                for dead in list(person_latest):
-                    if dead not in alive:
-                        person_latest.pop(dead, None)
-                for dead in list(person_last_at):
-                    if dead not in alive:
-                        person_last_at.pop(dead, None)
-                if 'profileRois' in state:
-                    state['profileRois'] = {k: v for k, v in state['profileRois'].items() if k in alive}
-                if 'faceCache' in state:
-                    state['faceCache'] = {k: v for k, v in state['faceCache'].items() if k in alive}
-                if hasattr(self, 'results') and session in self.results:
-                    self.results[session] = {k: v for k, v in self.results[session].items() if k in alive}
-                state['denseFaceBatch'] = len(faces) > 6
+                dense = len(faces) > 6
+                state['denseFaceBatch'] = dense
                 state['latestFacesAt'] = at
                 state['latestFaceIds'] = alive
-                for face in faces:
-                    person_latest[face['id']] = (frame, face, at)
+                registry = state.setdefault('studentRegistry', StudentSessionRegistry())
+                registry.sync_faces(frame, faces, at, dense=dense)
+                by_face, by_person = registry.export_observations()
+                if hasattr(self, 'results'):
+                    self.results[session] = by_face
+                if hasattr(self, 'person_results'):
+                    self.person_results[session] = by_person
+                if 'profileRois' in state:
+                    alive_keys = set(registry.sessions) | alive
+                    state['profileRois'] = {k: v for k, v in state['profileRois'].items() if k in alive_keys}
                 if not faces:
                     if hasattr(self, 'results'):
                         self.results[session] = {}
+                    if hasattr(self, 'person_results'):
+                        self.person_results[session] = {}
                     state['faceAt'] = at
                     self.version = getattr(self, 'version', 0) + 1
             if need_objects:
@@ -344,10 +349,14 @@ class Perception:
     def snapshot(self, session, *, with_timestamp=False):
         with self.lock:
             output = {key:dict(value) for key,value in self.results.get(session, {}).items()}
+            person_output = {key:dict(value) for key,value in getattr(self, 'person_results', {}).get(session, {}).items()}
             for key,value in self.scene_results.get(session,{}).items():
                 output.setdefault(key,dict(valid=False,eyeAspectRatio=0,yawOffset=0)).update(value)
+                pid = value.get('personId')
+                if pid is not None:
+                    person_output.setdefault(pid,dict(valid=False,eyeAspectRatio=0,yawOffset=0)).update(value)
             if with_timestamp:
-                return dict(observations=output, faceAt=self.sessions.get(session, {}).get('faceAt', 0))
+                return dict(observations=output, personObservations=person_output, faceAt=self.sessions.get(session, {}).get('faceAt', 0))
             return output
 
     @property
@@ -391,6 +400,7 @@ class Perception:
             return tracker.snapshot(state.get('lastAt',0)) if tracker else []
 
     def release(self, session):
+        empty = False
         with self.lock:
             self.latest.pop(session, None)
             self.scene_latest.pop(session, None)
@@ -400,11 +410,32 @@ class Perception:
             self.scene_boxes.pop(session, None)
             self.scene_objects.pop(session, None)
             self.results.pop(session, None)
-            self.sessions.pop(session, None)
+            if hasattr(self, 'person_results'):
+                self.person_results.pop(session, None)
+            state = self.sessions.pop(session, None)
+            if isinstance(state, dict):
+                reg = state.get('studentRegistry')
+                if reg is not None:
+                    for s in reg.sessions.values():
+                        s.pending_job = None
+                        s.pending_thumb = None
+                        s.last_thumb = None
+                        s.last_observation = None
+                    reg.sessions.clear()
+                for key in ('bodyHistory', 'poseHistory', 'restHistory'):
+                    buf = state.get(key)
+                    if hasattr(buf, 'clear'):
+                        buf.clear()
+                state.clear()
             if hasattr(self, 'session_features'):
                 self.session_features.pop(session, None)
                 self.active_features = merge_features(list(self.session_features.values()))
             self.actions.release(session)
+            empty = len(self.sessions) == 0
+        if getattr(self, 'profile_cfg', {}).get('lazyOptionalModels', True):
+            self._release_unused_models()
+        if empty:
+            gc.collect()
 
     def _state(self, session):
         with self.lock:
@@ -708,7 +739,7 @@ class Perception:
             lm = result.face_landmarks[0]
             mw = max(1.0, distance(points[61], points[291]))
             outer = distance(points[0], points[17]) / mw
-            if outer > 0.28:
+            if outer > 0.28 and face["facePixels"] >= 28:
                 gray = cv2.cvtColor(scaled, cv2.COLOR_BGR2GRAY).astype(np.float32)
                 sh_s, sw_s = gray.shape[:2]
                 mcx = int(round((lm[13].x + lm[14].x) * 0.5 * sw_s))
@@ -799,6 +830,73 @@ class Perception:
             yawDeg=yaw, pitchDeg=pitch,
             observedAt=at, facePixels=float(face['facePixels']), quality=quality)
 
+    def _process_student(self, session, state, student, job, thumb, box):
+        face_id = None
+        try:
+            with self.lock:
+                if self.sessions.get(session) is not state or self.stop.is_set():
+                    student.busy = False
+                    return
+                dense = bool(state.get('denseFaceBatch', False))
+            if job is None:
+                with self.lock:
+                    student.busy = False
+                return
+            frame, face, at = job
+            face_id = face['id']
+            use_mesh = self._feature_enabled(session, 'faceMesh')
+            use_heading = self._feature_enabled(session, 'faceHeading')
+            if not use_mesh and not use_heading:
+                with self.lock:
+                    student.busy = False
+                return
+            self._dense_face_batch = dense
+            if use_mesh and face.get('facePixels', 0) >= 18:
+                measurement = self._face(frame, face, at, session, state)
+            elif use_heading:
+                measurement = self._face_heading_only(frame, face, at)
+            else:
+                measurement = None
+            with self.lock:
+                if self.sessions.get(session) is not state:
+                    student.busy = False
+                    return
+                registry = state.get('studentRegistry')
+                published = registry.complete(student, measurement, thumb, box, at) if registry is not None else measurement
+                if published is not None:
+                    copy_obs = dict(published)
+                    if student.person_id is not None:
+                        copy_obs.setdefault('personId', student.person_id)
+                        if hasattr(self, 'person_results'):
+                            self.person_results.setdefault(session, {})[student.person_id] = dict(copy_obs)
+                    self.results.setdefault(session, {})[face_id] = copy_obs
+                    if student.face_id is not None and student.face_id != face_id:
+                        self.results.setdefault(session, {})[student.face_id] = dict(copy_obs)
+                person_last_at = state.setdefault('personLastAt', {})
+                person_last_at[face_id] = max(person_last_at.get(face_id, 0), at)
+                active_ids = state.get('latestFaceIds') or set()
+                if active_ids and all(person_last_at.get(fid, 0) >= at for fid in active_ids):
+                    state['faceAt'] = max(state.get('faceAt', 0), at)
+                elif not active_ids:
+                    state['faceAt'] = max(state.get('faceAt', 0), at)
+                self.version = getattr(self, 'version', 0) + 1
+                self.timings['faceLatencyMs'] = int(time.time() * 1000) - at
+                if registry is not None:
+                    self.timings.update(registry.stats())
+            self.face_error = None
+        except Exception as error:
+            import traceback
+            traceback.print_exc()
+            self.face_error = str(error)
+            with self.lock:
+                student.busy = False
+        finally:
+            with self.lock:
+                self.active_face_jobs -= 1
+                student.busy = False
+            if hasattr(self, 'face_event'):
+                self.face_event.set()
+
     def _process_person(self, session, state, face_id):
         try:
             with self.lock:
@@ -850,12 +948,10 @@ class Perception:
             traceback.print_exc()
             self.face_error = str(error)
         finally:
-            retrigger = False
             with self.lock:
+                self.active_face_jobs -= 1
                 state.get('personBusy', set()).discard(face_id)
-                if self.sessions.get(session) is state and face_id in state.get('personLatest', {}):
-                    retrigger = True
-            if retrigger and hasattr(self, 'face_event'):
+            if hasattr(self, 'face_event'):
                 self.face_event.set()
 
     def _loop(self):
@@ -869,9 +965,35 @@ class Perception:
                     break
             if self.stop.is_set():
                 break
-            candidates = []
+            student_candidates = []
+            legacy_candidates = []
             with self.lock:
                 for session, state in list(self.sessions.items()):
+                    registry = state.get('studentRegistry')
+                    if registry is not None:
+                        dense = bool(state.get('denseFaceBatch', False))
+                        at = state.get('latestFacesAt', state.get('lastAt', 0))
+                        person_last_at = state.setdefault('personLastAt', {})
+                        skipped_any = False
+                        for student in list(registry.sessions.values()):
+                            if student.pending_job is None or student.busy:
+                                continue
+                            prio = student.priority_for(at, dense=dense)
+                            if prio is None:
+                                student.pending_job = None
+                                student.skipped_count += 1
+                                registry.total_skipped += 1
+                                if student.face_id is not None:
+                                    person_last_at[student.face_id] = max(person_last_at.get(student.face_id, 0), at)
+                                skipped_any = True
+                                continue
+                            student_candidates.append((prio[0], prio[1], session, state, student))
+                        if skipped_any:
+                            active_ids = state.get('latestFaceIds') or set()
+                            if active_ids and all(person_last_at.get(fid, 0) >= at for fid in active_ids):
+                                state['faceAt'] = max(state.get('faceAt', 0), at)
+                            self.timings.update(registry.stats())
+                        continue
                     person_latest = state.get('personLatest')
                     if not person_latest:
                         continue
@@ -879,24 +1001,57 @@ class Perception:
                     person_last_at = state.setdefault('personLastAt', {})
                     for face_id in list(person_latest):
                         if face_id not in person_busy:
-                            candidates.append((person_last_at.get(face_id, 0), session, state, face_id))
-                candidates.sort(key=lambda item: item[0])
-                to_submit = []
-                for _, session, state, face_id in candidates:
+                            legacy_candidates.append((person_last_at.get(face_id, 0), session, state, face_id))
+                student_candidates.sort(key=lambda item: (item[0], item[1]))
+                legacy_candidates.sort(key=lambda item: item[0])
+                to_submit_students = []
+                to_submit_legacy = []
+                any_dense = any(bool(s.get('denseFaceBatch', False)) for s in self.sessions.values())
+                effective_workers = min(self.face_workers, 3) if (student_candidates and any_dense) else self.face_workers
+                free = max(0, effective_workers - self.active_face_jobs)
+                for _, _, session, state, student in student_candidates:
+                    if free <= 0:
+                        break
+                    if self.sessions.get(session) is not state or student.busy or student.pending_job is None:
+                        continue
+                    job = student.pending_job
+                    thumb = student.pending_thumb
+                    box = student.pending_box
+                    student.pending_job = None
+                    student.busy = True
+                    self.active_face_jobs += 1
+                    free -= 1
+                    to_submit_students.append((session, state, student, job, thumb, box))
+                for _, session, state, face_id in legacy_candidates:
+                    if free <= 0:
+                        break
                     if self.sessions.get(session) is not state:
                         continue
                     person_busy = state.setdefault('personBusy', set())
                     if face_id in person_busy or face_id not in state.get('personLatest', {}):
                         continue
+                    self.active_face_jobs += 1
+                    free -= 1
                     person_busy.add(face_id)
-                    to_submit.append((session, state, face_id))
+                    to_submit_legacy.append((session, state, face_id))
             pool = getattr(self, 'face_pool', None)
-            for session, state, face_id in to_submit:
+            for session, state, student, job, thumb, box in to_submit_students:
+                if pool is not None:
+                    try:
+                        pool.submit(self._process_student, session, state, student, job, thumb, box)
+                    except RuntimeError:
+                        with self.lock:
+                            self.active_face_jobs -= 1
+                            student.busy = False
+                else:
+                    self._process_student(session, state, student, job, thumb, box)
+            for session, state, face_id in to_submit_legacy:
                 if pool is not None:
                     try:
                         pool.submit(self._process_person, session, state, face_id)
                     except RuntimeError:
                         with self.lock:
+                            self.active_face_jobs -= 1
                             state.get('personBusy', set()).discard(face_id)
                 else:
                     self._process_person(session, state, face_id)

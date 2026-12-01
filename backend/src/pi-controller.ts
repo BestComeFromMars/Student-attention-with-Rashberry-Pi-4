@@ -10,6 +10,7 @@ import { log } from './logger.js';
 // Windows mDNS can return only an IPv6 address for all:true, while the Pi's
 // HTTP controller listens on IPv4. Resolve .local explicitly without pinning DHCP IPs.
 const resolvedHosts = new Map<string, { address: string; at: number }>();
+let loggedHostFallback = false;
 export function forgetPiAddress(base: string) { resolvedHosts.delete(new URL(base).hostname); }
 export async function piControlUrl(path: string, base: string) {
   const url = new URL(path, base);
@@ -19,13 +20,17 @@ export async function piControlUrl(path: string, base: string) {
     if (!cached || Date.now() - cached.at > 60000) {
       try {
         cached = { address: (await lookup(hostname, { family: 4 })).address, at: Date.now() };
+        loggedHostFallback = false;
       } catch (error) {
         // A missed multicast reply must not interrupt a still-working connection.
         // A real HTTP connection failure discards this address in request().
         const fallback = process.env.PI_HOST_FALLBACK;
         if (!cached && fallback && isIP(fallback) === 4) {
           cached = { address: fallback, at: Date.now() };
-          log('PI', 'Hotspot chưa phân giải tên .local; đang dùng địa chỉ dự phòng trong cấu hình riêng.', 'warn', 'pi-host-fallback');
+          if (!loggedHostFallback) {
+            loggedHostFallback = true;
+            log('PI', 'Hotspot chưa phân giải tên .local; đang dùng địa chỉ dự phòng trong cấu hình riêng.', 'warn', 'pi-host-fallback');
+          }
         }
         if (!cached) throw error;
         cached.at = Date.now();
@@ -68,6 +73,7 @@ export class PiController {
   private started = false;
   private reportedOffline = false;
   private consecutiveFailures = 0;
+  private suspended = false;
   constructor(private source: PiSource, private options: Options) {
     const url = new URL(options.url);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
@@ -149,17 +155,31 @@ export class PiController {
     void this.poll();
   }
   private async poll() {
-    if (this.closed) return;
+    if (this.closed || this.suspended) return;
     try {
       const previousBoot = this.device.bootId;
       await this.serialize(() => this.request('/heartbeat', { ready: !this.poweringOff && this.options.ready() }, true));
       if (this.poweringOff && previousBoot && this.device.bootId !== previousBoot) this.poweringOff = false;
-      if (!this.closed && !this.poweringOff && this.device.state === 'streaming' && this.options.ready()) {
+      if (!this.closed && !this.poweringOff && !this.suspended && this.device.state === 'streaming' && this.options.ready()) {
         if (this.child && Date.now() - this.lastFrame > 7000) this.stopReader();
         if (!this.child) this.startReader();
       }
     } catch { /* A failed heartbeat is reflected in status; retry without flooding logs. */ }
-    if (!this.closed) this.timer = setTimeout(() => { void this.poll(); }, 2000);
+    if (!this.closed && !this.suspended) this.timer = setTimeout(() => { void this.poll(); }, 2000);
+  }
+  suspend() {
+    if (this.suspended) return;
+    this.suspended = true;
+    clearTimeout(this.timer);
+    this.stopReader();
+  }
+  resume() {
+    if (!this.suspended) return;
+    this.suspended = false;
+    if (!this.closed) {
+      clearTimeout(this.timer);
+      void this.poll();
+    }
   }
   command(command: 'start' | 'stop' | 'shutdown') {
     return this.serialize(async () => {
@@ -167,6 +187,9 @@ export class PiController {
       log('ĐIỀU KHIỂN', { start: 'Yêu cầu bật camera Pi.', stop: 'Yêu cầu tắt camera Pi.', shutdown: 'Người dùng đã xác nhận tắt Raspberry Pi.' }[command]);
       if (command !== 'start') this.stopReader();
       const status = await this.request('/' + command);
+      if (command === 'start' && !this.suspended && status.state === 'streaming' && this.options.ready() && !this.child) {
+        this.startReader();
+      }
       if (command === 'shutdown') {
         this.poweringOff = true;
       }

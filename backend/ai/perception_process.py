@@ -207,6 +207,10 @@ class PerceptionProcess:
         self._drain()
         return self.state.get(session, {}).get('observations', {}) if session in self.sessions else {}
 
+    def person_snapshot(self, session):
+        self._drain()
+        return self.state.get(session, {}).get('personObservations', {}) if session in self.sessions else {}
+
     def wait_for_faces(self, session, at, timeout=15):
         deadline = time.monotonic() + timeout
         while True:

@@ -12,6 +12,7 @@ class RuntimeProfileAndGatingTests(unittest.TestCase):
     def test_resolves_8gb_lite_and_16gb_balanced_profiles(self):
         lite = resolve_profile('auto', total_mb=8192)
         balanced = resolve_profile('auto', total_mb=16384)
+        self.assertEqual((lite['faceWorkers'], balanced['faceWorkers']), (4, 6))
         self.assertEqual(lite['name'], 'lite')
         self.assertEqual(lite['personModel'], 'yolo11n.onnx')
         self.assertEqual(lite['faceModel'], 'scrfd_2.5g.onnx')

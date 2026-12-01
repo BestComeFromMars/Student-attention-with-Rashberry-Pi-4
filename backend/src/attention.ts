@@ -31,7 +31,7 @@ const LABELS: Record<Kind, string> = {
   head_turned:'Quay lệch hướng lâu',torso_turned:'Có dấu hiệu quay thân sang bên',
   turned_smiling:'Quay sang bên kèm cười',upper_body_slumped:'Có dấu hiệu gục đầu/thân trên',
 };
-const GAP = 2000;
+const GAP = 2600;
 const OBJECT_GAP = 5000;
 // Specificity-first arbitration: composite/specific behaviors always win over
 // generic parent postures (e.g., upper_body_slumped > head_down; talking /
@@ -48,6 +48,7 @@ export class AttentionEvaluator {
   constructor(private readonly settings:ObservationSettings=defaultObservationSettings()){}
   private history = new Map<string, History>();
   private actions = new ActionEvaluator();
+  private classYawBaseline: number | null = null;
   private sample(history: History, key: string, active: boolean | null, at: number, now: number, required: number, gap = GAP) {
     let timer = history.timers.get(key);
     if (active === null || !usable(at) || now - at > gap || at > now + 1000) {
@@ -73,13 +74,32 @@ export class AttentionEvaluator {
     const ids = new Set(tracks.map(track => track.id));
     this.actions.retain(ids);
     for (const id of this.history.keys()) if (!ids.has(id)) this.history.delete(id);
+    const baseCameraYaw = configuredCameraYaw();
+    if (baseCameraYaw === 0) {
+      const yaws: number[] = [];
+      for (const t of tracks) {
+        const o = t.observation;
+        if (t.status === 'visible' && t.faceVisibility !== 'unavailable' && o && (o.valid || o.headPoseValid) &&
+            usable(o.yawDeg) && usable(o.observedAt) && now - o.observedAt <= GAP) {
+          yaws.push(o.yawDeg);
+        }
+      }
+      if (yaws.length >= 8) {
+        yaws.sort((a, b) => a - b);
+        const median = yaws[Math.floor(yaws.length / 2)];
+        const clamped = Math.max(-35, Math.min(35, median));
+        this.classYawBaseline = this.classYawBaseline === null ? clamped : this.classYawBaseline * 0.8 + clamped * 0.2;
+      }
+    }
+    const effectiveCameraYaw = baseCameraYaw !== 0 ? baseCameraYaw : (this.classYawBaseline ?? 0);
     return tracks.map(track => {
       let history = this.history.get(track.id);
       if (!history || (history.owner != null && track.personId != null && history.owner !== track.personId)) {
         history = { owner: track.personId, timers: new Map(), face: new FacialBehavior(this.settings.thresholds), headDown: false, pitchBaseline: null,
-          head: new HeadMotion(this.settings.thresholds),posture:new PostureBehavior(now,configuredCameraYaw(),this.settings.thresholds), alerts: new Map() };
+          head: new HeadMotion(this.settings.thresholds),posture:new PostureBehavior(now,effectiveCameraYaw,this.settings.thresholds), alerts: new Map() };
         this.history.set(track.id, history);
       }
+      history.posture.setCameraYaw(effectiveCameraYaw);
       history.owner ??= track.personId;
       const actions=this.actions.evaluate(track.id,track.status==='visible'?track.actions?.map(action=>({...action})):track.actions?.map(action=>({...action,state:'unavailable'})),now);
       const sleep=this.settings.enabled.upper_body_slumped&&actions.find(action=>action.type==='slumped_on_desk'&&action.state==='confirmed');
@@ -164,7 +184,7 @@ export class AttentionEvaluator {
       const headAt = useFaceHeading ? faceAt : bodyHeading ? bodyAt : now;
       const yaw=useFaceHeading?observation!.yawDeg!:bodyHeading?bodyYawDegrees(observation!.headYaw!):null;
       const headSource=useFaceHeading?'face_pose':'body_keypoints';
-      signals.push(history.head.update(track.status !== 'visible'||yaw===null ? null : Math.max(-1,Math.min(1,(yaw-configuredCameraYaw())/90)), headAt, now,
+      signals.push(history.head.update(track.status !== 'visible'||yaw===null ? null : Math.max(-1,Math.min(1,(yaw-effectiveCameraYaw)/90)), headAt, now,
         yaw===null?undefined:headSource));
       const posture=history.posture.update({
         heading:yaw===null?null:{value:yaw,source:headSource,at:headAt},

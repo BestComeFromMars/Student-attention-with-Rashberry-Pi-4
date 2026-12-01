@@ -50,16 +50,16 @@ describe('daily JSON history with bounded portraits',()=>{
     expect((await store.get(id)).eventCount).toBe(45);
     await expect(store.photo(id,values[0].captureId)).rejects.toMatchObject({status:404});
   });
-  it('keeps only the latest capture and single latest label per student trackId',async()=>{
+  it('retains separate episode photos for the same student trackId',async()=>{
     const id=randomUUID(),firstId=randomUUID(),secondId=randomUUID();
     await store.create({id,startedAt:start,source:'pi'});
     await store.update(id,{captures:[{...person(firstId,1,1),trackId:'B',displayName:'Học sinh B',labels:['Quay lệch hướng lâu','Cúi đầu'],photo:await photo('#ff0000')}]});
     await store.update(id,{captures:[{...person(secondId,1,2),trackId:'B',displayName:'Học sinh B',labels:['Gục người'],lastAt:start+5000,photo:await photo('#0000ff')}]});
     const detail=await store.get(id);
     expect(detail.peopleCount).toBe(1);
-    expect(detail.captures).toHaveLength(1);
+    expect(detail.captures).toHaveLength(2);
     expect(detail.captures[0]).toMatchObject({captureId:secondId,trackId:'B',labels:['Gục người'],lastAt:start+5000});
-    expect(await readdir(join(folder,'2026-11-15',id))).toEqual([secondId+'.jpg']);
+    expect((await readdir(join(folder,'2026-11-15',id))).sort()).toEqual([firstId+'.jpg',secondId+'.jpg'].sort());
   });
   it('marks a retained photo as preceding a new warning without writing another JPEG',async()=>{
     const id=randomUUID(),capture=person();await store.create({id,startedAt:start,source:'pi'});

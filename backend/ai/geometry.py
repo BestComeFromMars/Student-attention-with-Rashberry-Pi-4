@@ -374,6 +374,22 @@ class FaceGeometry:
         if self.last_scan==0:
             self._merge(self._detect(frame),now_ms)
             self.last_scan = now_ms
+            if len(self.tracks) > 8:
+                for track in self.tracks:
+                    if track['seen']==now_ms:
+                        track['visualAt']=now_ms;track.pop('visualLostAt',None)
+                self.tracks=[t for t in self.tracks if now_ms-t['seen']<=2000][:self.max_faces]
+                self.visual.items.clear()
+                self.history.clear()
+                self.timings=dict(prepareMs=0,visualMs=0,refreshMs=round((time.perf_counter()-started)*1000,2),
+                                  faceScheduling='current_frame_dense')
+                return [dict(id=t['id'],box=list(t['box']),score=t['score'],anchors=t['anchors'],
+                    detectedAt=t['seen'],facePixels=float(t['box'][2]*width),
+                    detectorVerified=t.get('detectorVerified',False),evidenceMode=t.get('evidenceMode'),
+                    verifiedAt=t.get('verifiedAt'),detectorModel=t.get('detectorModel'),
+                    detectionHits=t.get('detectionHits',1),scrfdScore=t.get('scrfdScore',0.),
+                    quality=t.get('quality'),visualAt=t.get('visualAt'),missedScans=t.get('missedScans',0),
+                    missedAt=t.get('missedAt')) for t in self.tracks if t['seen']==now_ms]
         elif now_ms-self.last_scan >= self._scan_interval(now_ms):
             tiled = max(width,height)>1280
             reference = {track["id"]:list(track["box"]) for track in self.tracks}

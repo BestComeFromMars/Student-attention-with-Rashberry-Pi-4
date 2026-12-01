@@ -25,18 +25,18 @@ export interface HistoryRun {
 interface Day {version:1;date:string;nextRunNumber:number;runs:HistoryRun[];deletedRunIds:string[]}
 export interface CaptureUpdate extends HistoryCapture {photo?:string}
 const summary=(run:HistoryRun)=>({id:run.id,date:run.date,number:run.number,startedAt:run.startedAt,endedAt:run.endedAt,
-  source:run.source,cameraLabel:run.cameraLabel,peopleCount:run.captures.length,eventCount:run.captures.reduce((n,c)=>n+c.count,0)});
+  source:run.source,cameraLabel:run.cameraLabel,peopleCount:new Set(run.captures.map(c=>c.trackId)).size,eventCount:run.captures.reduce((n,c)=>n+c.count,0)});
 const publicCapture=(run:HistoryRun,capture:HistoryCapture)=>({...capture,labels:capture.labels.slice(0,1),
   ...(capture.photoRevision?{photoUrl:`/api/history/runs/${run.id}/captures/${capture.captureId}/photo?v=${capture.photoRevision}`}:{})});
 function dedupeCaptures(captures:HistoryCapture[]):HistoryCapture[]{
   const byTrack=new Map<string,HistoryCapture>();
   for(const item of captures){
     const normalized:HistoryCapture={...item,labels:item.labels.slice(0,1)};
-    const existing=byTrack.get(item.trackId);
-    if(!existing){byTrack.set(item.trackId,normalized);continue;}
+    const existing=byTrack.get(item.captureId);
+    if(!existing){byTrack.set(item.captureId,normalized);continue;}
     const newer=normalized.lastAt>existing.lastAt||(normalized.lastAt===existing.lastAt&&normalized.revision>=existing.revision);
     const latest=newer?normalized:existing;
-    byTrack.set(item.trackId,{...latest,firstAt:Math.min(existing.firstAt,normalized.firstAt),
+    byTrack.set(item.captureId,{...latest,firstAt:Math.min(existing.firstAt,normalized.firstAt),
       count:existing.captureId===normalized.captureId?Math.max(existing.count,normalized.count):existing.count+normalized.count});
   }
   return [...byTrack.values()];
@@ -114,7 +114,7 @@ export class HistoryStore {
       const value=raw as Record<string,unknown>;if(!value||typeof value!=='object')fail();
       const captureId=id(value.captureId),revision=integer(value.revision);
       const trackId=text(value.trackId,60);
-      const previous=target.captures.find(c=>c.captureId===captureId||c.trackId===trackId);
+      const previous=target.captures.find(c=>c.captureId===captureId);
       const sameCapture=Boolean(previous&&previous.captureId===captureId);
       if(sameCapture&&revision<=previous!.revision)continue;
       const count=integer(value.count),firstAt=timestamp(value.firstAt),lastAt=timestamp(value.lastAt);
@@ -131,7 +131,7 @@ export class HistoryStore {
       if(value.photo!==undefined){
         if(typeof value.photo!=='string'||value.photo.length>180000||!/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(value.photo))fail('Ảnh lịch sử phải là JPEG hợp lệ.');
         const bytes=Buffer.from(value.photo.slice(value.photo.indexOf(',')+1),'base64');
-        try{photo=await sharp(bytes,{limitInputPixels:262144}).resize(160,160,{fit:'cover'}).jpeg({quality:82}).toBuffer();}
+        try{photo=await sharp(bytes,{limitInputPixels:262144}).resize(480,480,{fit:'inside',withoutEnlargement:true}).jpeg({quality:82}).toBuffer();}
         catch{fail('Không đọc được ảnh mặt trong lịch sử.');}
         capture.photoAt=timestamp(value.photoAt??lastAt);capture.photoBeforeAlert=value.photoBeforeAlert===true;capture.photoRevision=revision;
       }

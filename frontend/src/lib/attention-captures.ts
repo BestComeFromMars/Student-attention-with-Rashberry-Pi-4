@@ -6,7 +6,12 @@ export interface AttentionCapture {
   captureId?: string; revision?: number;
 }
 type Portrait = { photo: string; at: number; wallAt: number };
-type CaptureFrame = HTMLCanvasElement | HTMLVideoElement;
+type CaptureFrame = HTMLCanvasElement | HTMLVideoElement | ImageBitmap;
+export function captureBox(track:StudentTrack):Box|undefined {
+  const bodyWarning=track.actionAlert?.type==='slumped_on_desk' ||
+    track.alerts?.some(alert=>['upper_body_slumped','torso_turned'].includes(alert.type));
+  return bodyWarning ? track.personBox : track.faceBox ?? (track.boxKind==='face'?track.box:undefined);
+}
 const owner = (track: StudentTrack) => String(track.personId ?? track.geometryId ?? track.id);
 export const CAPTURE_LIMIT = 40;
 function latestAttentionLabels(alerts: NonNullable<StudentTrack['alerts']>, action?: StudentTrack['actionAlert']): string[] {
@@ -20,14 +25,27 @@ function latestAttentionLabels(alerts: NonNullable<StudentTrack['alerts']>, acti
 
 /** Crop only a current, independently located face from the paired analyzed image. */
 export function captureFace(frame: CaptureFrame, track: StudentTrack): string | undefined {
-  if (track.status !== 'visible' || track.faceVisibility === 'unavailable' || track.trackingState && !['face', 'visual'].includes(track.trackingState)) return;
+  if (track.status !== 'visible') return;
   const width = 'videoWidth' in frame ? frame.videoWidth : frame.width;
   const height = 'videoHeight' in frame ? frame.videoHeight : frame.height;
-  const box: Box | undefined = track.faceBox ?? (track.boxKind === 'face' ? track.box : undefined);
+  const box = captureBox(track);
   if (!box || !width || !height || ![box.x, box.y, box.width, box.height].every(Number.isFinite) ||
     box.x < 0 || box.y < 0 || box.width <= 0 || box.height <= 0 || box.x + box.width > 1.000001 || box.y + box.height > 1.000001) return;
   const w = box.width * width, h = box.height * height;
   if (Math.min(w, h) < 16) return;
+  const body=box===track.personBox;
+  if(body){
+    const x=Math.max(0,(box.x-box.width*.08)*width),y=Math.max(0,(box.y-box.height*.08)*height);
+    const cw=Math.min(width-x,w*1.16),ch=Math.min(height-y,h*1.16);
+    try{
+      const canvas=document.createElement('canvas'),scale=Math.min(1,480/Math.max(cw,ch));
+      canvas.width=Math.max(1,Math.round(cw*scale));canvas.height=Math.max(1,Math.round(ch*scale));
+      const context=canvas.getContext('2d');if(!context)return;
+      context.drawImage(frame,x,y,cw,ch,0,0,canvas.width,canvas.height);
+      return canvas.toDataURL('image/jpeg',.82);
+    }catch{return;}
+  }
+  if(track.faceVisibility==='unavailable'||track.trackingState&&!['face','visual'].includes(track.trackingState))return;
   const side = Math.min(width, height, Math.max(w, h) * 1.2);
   const x = Math.max(0, Math.min(width - side, (box.x + box.width / 2) * width - side / 2));
   const y = Math.max(0, Math.min(height - side, (box.y + box.height / 2) * height - side / 2));
@@ -48,10 +66,11 @@ export class AttentionCaptures {
   private records = new Map<string, AttentionCapture>();
   private identities = new Map<string, string>();
   private photoAttempts = new Map<string, number>();
+  private bodyPhotos = new Set<string>();
   private playbackPhotos = new Map<string, { warningAt: number; preferred: boolean }>();
   constructor(private readonly crop = captureFace, private readonly changed?: (capture: AttentionCapture) => void) { }
   clear() { this.clearRecords(); this.owners.clear(); this.warnings.clear(); this.identities.clear(); this.photoAttempts.clear(); }
-  clearRecords() { this.entries.clear(); this.faces.clear(); this.records.clear(); this.playbackPhotos.clear(); }
+  clearRecords() { this.entries.clear(); this.faces.clear(); this.records.clear(); this.playbackPhotos.clear(); this.bodyPhotos.clear(); }
   snapshot() { return [...this.entries.values()].sort((a, b) => b.lastAt - a.lastAt).map(entry => ({ ...entry, labels: [...entry.labels] })); }
   private identify(track: StudentTrack) {
     const identity = owner(track);
@@ -73,14 +92,14 @@ export class AttentionCaptures {
     while (this.entries.size > CAPTURE_LIMIT) { const oldest = [...this.entries.values()].sort((a, b) => a.lastAt - b.lastAt)[0]; this.entries.delete(oldest.id); }
   }
   portraitDue(track: StudentTrack, now: number) {
-    if (track.status !== 'visible' || track.faceVisibility === 'unavailable' || !track.faceBox && track.boxKind !== 'face') return;
+    if (track.status !== 'visible' || !captureBox(track)) return;
     const key = this.identify(track), attempt = this.photoAttempts.get(track.id);
     if (attempt !== undefined && now - attempt < 1000) return;
     const entry = this.entries.get(track.id) ?? this.records.get(key);
     const activeAlert = track.attention === 'needs_attention' && ((track.alerts ?? []).some(a => !a.held) || Boolean(track.actionAlert));
     // Only schedule background portrait crops when an alert or existing record
     // still lacks a direct during-alert photo; never re-photograph after alert.
-    if (entry?.photo && !entry.photoBeforeAlert) return;
+    if (entry?.photo && !entry.photoBeforeAlert && (captureBox(track)!==track.personBox||this.bodyPhotos.has(key))) return;
     if (!activeAlert && !entry) return;
     this.photoAttempts.set(track.id, now); return key;
   }
@@ -90,7 +109,9 @@ export class AttentionCaptures {
     this.faces.set(track.id, { photo, at: now, wallAt });
     const metadata = this.records.get(captureId), entry = this.entries.get(track.id) ?? metadata;
     const current = track.attention === 'needs_attention' && ((track.alerts ?? []).some(a => !a.held) || Boolean(track.actionAlert));
-    if (entry && current && (!entry.photo || entry.photoBeforeAlert) && (entry.photoAt ?? 0) <= wallAt) {
+    const body=captureBox(track)===track.personBox&&Boolean(track.personBox);
+    if (entry && current && (!entry.photo || entry.photoBeforeAlert || body&&!this.bodyPhotos.has(captureId)) && (entry.photoAt ?? 0) <= wallAt) {
+      if(body)this.bodyPhotos.add(captureId);
       this.commit({ ...entry, photo, lastAt: Math.max(entry.lastAt, wallAt), photoAt: wallAt, photoBeforeAlert: false }, true); return true;
     }
     return this.fillPortrait(track, owner(track), photo, wallAt);
@@ -118,8 +139,8 @@ export class AttentionCaptures {
   update(tracks: StudentTrack[], frame: CaptureFrame | null, now: number, wallAt = Date.now()): AttentionCapture[] {
     const visible = new Set<string>();
     for (const track of tracks) {
-      const captureId = this.identify(track);
-      const entry = this.entries.get(track.id) ?? this.records.get(captureId);
+      let captureId = this.identify(track);
+      let entry = this.entries.get(track.id) ?? this.records.get(captureId);
       if (entry && entry.displayName !== track.displayName) { entry.displayName = track.displayName; this.commit(entry); }
       if (track.status !== 'visible') continue;
       visible.add(track.id);
@@ -128,6 +149,14 @@ export class AttentionCaptures {
       const current = track.attention === 'needs_attention' && (alerts.length > 0 || Boolean(action));
       const labels = latestAttentionLabels(alerts, action);
       const event = current && !this.warnings.has(captureId);
+      if(event && entry){
+        this.warnings.delete(captureId);
+        captureId=crypto.randomUUID();
+        this.identities.set(track.id,captureId);
+        this.faces.delete(track.id);
+        this.photoAttempts.delete(track.id);
+        entry=undefined;
+      }
       if (current) this.warnings.add(captureId);
       else if (!(track.alerts?.some(alert => alert.held) || action) &&
         (track.faceVisibility !== 'unavailable' || track.signals?.some(signal => signal.state === 'clear'))) this.warnings.delete(captureId);

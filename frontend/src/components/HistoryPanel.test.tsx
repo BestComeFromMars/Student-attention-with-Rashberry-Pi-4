@@ -25,6 +25,18 @@ function setup(){
   return {history,session,request,run};
 }
 describe('persistent attention panel',()=>{
+  it('groups repeated episodes under one expandable person',async()=>{
+    const {session,run}=setup();
+    run.captures.push({...run.captures[0],captureId:crypto.randomUUID(),count:1,photoUrl:'/second.jpg'});
+    render(<AttentionList state={base} session={session}/>);
+    await screen.findByText(/3 đợt nhận dạng/);
+    const summary=document.querySelector('.history-person-toggle')!;
+    expect(document.querySelectorAll('.history-person')).toHaveLength(1);
+    expect(summary.parentElement?.hasAttribute('open')).toBe(false);
+    fireEvent.click(summary);
+    expect(summary.parentElement?.hasAttribute('open')).toBe(true);
+    expect(screen.getAllByRole('img')).toHaveLength(2);
+  });
   it('opens the newest block and reads archived portraits and counts with the camera off',async()=>{
     const {history,session}=setup();render(<AttentionList state={base} session={session}/>);
     expect(await screen.findByRole('img',{name:/Ảnh Minh Anh/})).toBeDefined();

@@ -151,4 +151,40 @@ describe('Pi session recovery', () => {
     expect(createDetector).toHaveBeenCalledTimes(2);
     expect(session.getSnapshot().tracks).toEqual([]);
   });
+  it('does not deadlock on unready MJPEG img or drop active pixel-tracking AI on img error, and retries transient 408', async () => {
+    let calls = 0;
+    const dispose = vi.fn();
+    createDetector.mockResolvedValueOnce({
+      startTracking: vi.fn(async () => {}),
+      stopTracking: vi.fn(),
+      detect: vi.fn(async () => {
+        calls++;
+        if (calls <= 2) throw Object.assign(new Error('Khung hình Pi đã cũ.'), { status: 408 });
+        return [];
+      }),
+      dispose,
+    });
+    const fakeImg = { naturalWidth: 0 } as HTMLImageElement;
+    session.attachPiImage(fakeImg);
+    await session.startCamera();
+    await session.startDetection();
+    await vi.advanceTimersByTimeAsync(250);
+    expect(calls).toBeGreaterThanOrEqual(3);
+    expect(session.getSnapshot()).toMatchObject({ camera: 'on', detection: 'running', error: null });
+    session.piStreamError();
+    expect(session.getSnapshot()).toMatchObject({ camera: 'on', detection: 'running', error: null });
+    expect(dispose).not.toHaveBeenCalled();
+  });
+  it('auto-starts Pi camera and detection via startPiDemo using the real Raspberry Pi path', async () => {
+    device = { ...device, demo: true, demoLabel: 'class101.mp4' };
+    await session.startPiDemo();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(session.getSnapshot()).toMatchObject({
+      selectedDevice: 'raspberry-pi',
+      camera: 'on',
+      detection: 'running',
+      cameraLabel: 'Raspberry Pi 4 · class101.mp4',
+    });
+    expect(createDetector).toHaveBeenCalledWith('raspberry-pi');
+  });
 });
