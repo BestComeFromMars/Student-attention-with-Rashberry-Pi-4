@@ -164,7 +164,11 @@ export async function createDetector(source = ''): Promise<PersonDetector> {
         if(canvas.width!==captureWidth)canvas.width=captureWidth;
         if(canvas.height!==captureHeight)canvas.height=captureHeight;
         bitmap?.close();bitmap=null;
-        const snapshot=pixels?await pixels.snapshot():null;
+        let snapshot: Awaited<ReturnType<PixelCamera['snapshot']>> | null = null;
+        if(pixels){
+          try{snapshot=await pixels.snapshot();}
+          catch{snapshot=null;}
+        }
         geometryFrameId=snapshot?.id;
         try{
         if(encoder){
@@ -196,10 +200,29 @@ export async function createDetector(source = ''): Promise<PersonDetector> {
       const headers:Record<string,string>={};
       if(image)headers['Content-Type']='image/jpeg';
       if(geometryFrameId!==undefined)headers['X-Frame-Id']=String(geometryFrameId);
-      const response=await fetch(path,{
+      const sendDetect = () => fetch(path,{
         method:'POST',signal:AbortSignal.any([abort.signal,AbortSignal.timeout(90000)]),
         headers,body:image,
       });
+      let response: Response;
+      try {
+        response = await sendDetect();
+        if (response.status === 502 && !closed && !abort.signal.aborted) {
+          const contentType = response.headers.get('content-type') ?? '';
+          if (!contentType.includes('application/json')) {
+            await new Promise(resolveWait => setTimeout(resolveWait, 120));
+            if (!closed && !abort.signal.aborted) response = await sendDetect();
+          }
+        }
+      } catch (error) {
+        if (error instanceof TypeError && !closed && !abort.signal.aborted) {
+          await new Promise(resolveWait => setTimeout(resolveWait, 120));
+          if (!closed && !abort.signal.aborted) response = await sendDetect();
+          else throw error;
+        } else {
+          throw error;
+        }
+      }
       const data = await readResponse<unknown>(response);
       if (!record(data) || !Array.isArray(data.tracks) || !data.tracks.every(validTrack) ||
         new Set(data.tracks.map(track => track.id)).size !== data.tracks.length) invalidPayload();

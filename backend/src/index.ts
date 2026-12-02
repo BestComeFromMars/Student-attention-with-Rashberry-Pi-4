@@ -102,6 +102,10 @@ const piDemo = new PiDemoController(pi, {
 const history=new HistoryStore(process.env.HISTORY_DIR||fileURLToPath(new URL('../../uploads/detection-history/',import.meta.url)));
 const playbackDirectory = fileURLToPath(new URL('../storage/demo-video/', import.meta.url));
 const server = createServer(createApp({ engine, pi, sessions, piToken: process.env.PI_TOKEN, piController, piDemo, history, playbackDirectory }));
+// Keep HTTP/1.1 sockets alive longer than Vite's proxy pool to prevent 5s ECONNRESET mid-session.
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+server.requestTimeout = 120_000;
 const sweepTimer = setInterval(() => sessions.sweepIdle(Date.now(), engine), 60_000);
 sweepTimer.unref();
 let closing = false;

@@ -24,11 +24,11 @@ export class BoxPresentation {
     // Fast 1:1 tracking: catch up immediately; damp only micro-jitter.
     const position=1-Math.exp(-dt/(movement>.10?12:35));
     const scale=1-Math.exp(-dt/130);
-    const width=clamp(before.width+(box.width-before.width)*scale,box.width*.88,box.width*1.12);
-    const height=clamp(before.height+(box.height-before.height)*scale,box.height*.88,box.height*1.12);
+    const width=clamp(before.width+(box.width-before.width)*scale,Math.max(1e-4,box.width*.88),Math.min(1,box.width*1.12));
+    const height=clamp(before.height+(box.height-before.height)*scale,Math.max(1e-4,box.height*.88),Math.min(1,box.height*1.12));
     const x=Math.abs(cx-px)<=box.width*.01?px:px+(cx-px)*position;
     const y=Math.abs(cy-py)<=box.height*.01?py:py+(cy-py)*position;
-    return remember({x:clamp(x-width/2,0,1-width),y:clamp(y-height/2,0,1-height),width,height});
+    return remember({x:clamp(x-width/2,0,Math.max(0,1-width)),y:clamp(y-height/2,0,Math.max(0,1-height)),width,height});
   }
   update(tracks:StudentTrack[],objects:TrackedObject[],at:number){
     const alive=new Set<string>();

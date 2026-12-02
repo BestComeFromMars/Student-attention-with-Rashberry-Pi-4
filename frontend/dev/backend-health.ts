@@ -3,18 +3,28 @@ import { fileURLToPath } from 'node:url';
 import type { Plugin, ProxyOptions } from 'vite';
 
 const runtimeBackendFile = fileURLToPath(new URL('../../.runtime/backend.json', import.meta.url));
+let cachedTarget = 'http://127.0.0.1:3001';
+let cachedTargetAt = 0;
 
 /** Read the active backend origin written by backend/src/index.ts when port 3001 is busy. */
-export function resolveBackendTarget(explicitUrl?: string): string {
+export function resolveBackendTarget(explicitUrl?: string, force = false): string {
   if (explicitUrl) return explicitUrl;
+  const now = Date.now();
+  if (!force && now - cachedTargetAt < 1000) return cachedTarget;
+  cachedTargetAt = now;
   try {
     const info = JSON.parse(readFileSync(runtimeBackendFile, 'utf8')) as { origin?: unknown; port?: unknown };
-    if (typeof info?.origin === 'string' && /^https?:\/\/[^/]+$/i.test(info.origin)) return info.origin;
+    if (typeof info?.origin === 'string' && /^https?:\/\/[^/]+$/i.test(info.origin)) {
+      cachedTarget = info.origin;
+      return cachedTarget;
+    }
     if (typeof info?.port === 'number' && Number.isInteger(info.port) && info.port > 0) {
-      return `http://127.0.0.1:${info.port}`;
+      cachedTarget = `http://127.0.0.1:${info.port}`;
+      return cachedTarget;
     }
   } catch { /* Backend not started yet or runtime marker removed. */ }
-  return 'http://127.0.0.1:3001';
+  cachedTarget = 'http://127.0.0.1:3001';
+  return cachedTarget;
 }
 
 /** A missing backend is an expected startup state, not a Vite proxy stack trace. */

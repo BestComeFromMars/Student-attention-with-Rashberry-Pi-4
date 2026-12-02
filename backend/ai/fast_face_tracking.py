@@ -133,6 +133,9 @@ class FastFaceTracking:
                     points=np.float32([[rx,ry],[rx+rw,ry],[rx,ry+rh],[rx+rw,ry+rh]])
                     points=cv2.transform(points[None],inverse)[0]/scale+np.array([left,top])
                     x,y=points.min(axis=0);right_box,bottom_box=points.max(axis=0)
+                    if right_box<=0 or bottom_box<=0 or x>=w or y>=h:continue
+                    x,y=max(0.,float(x)),max(0.,float(y))
+                    right_box,bottom_box=min(float(w),float(right_box)),min(float(h),float(bottom_box))
                     bw,bh=right_box-x,bottom_box-y
                     if bw<20 or bh<20:continue
                     anchors=cv2.transform(row[4:14].reshape(1,5,2),inverse)[0]/scale+np.array([left,top])

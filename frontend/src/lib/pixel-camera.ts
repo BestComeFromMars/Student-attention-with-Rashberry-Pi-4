@@ -15,7 +15,7 @@ export class PixelCamera {
   private inFlight=0;
   private failures=0;
 
-  private latest:{image:ImageBitmap;id:number;at:number}|null=null;
+  private latest:{image:ImageBitmap;id:number;at:number;borrows:number;retired:boolean}|null=null;
   private callback=0;
   private raf=0;
   private controller=new AbortController();
@@ -24,6 +24,12 @@ export class PixelCamera {
   constructor(private endpoint:()=>Promise<string>,private video:HTMLVideoElement|null,
     private pi:boolean|null,private present:(frame:CameraFrame|null)=>void,
     private nextFrame:()=>number){}
+
+  private retire(slot:{image:ImageBitmap;borrows:number;retired:boolean}|null){
+    if(!slot)return;
+    slot.retired=true;
+    if(slot.borrows<=0)slot.image.close();
+  }
 
   private async latestFrame(){
     let timer:ReturnType<typeof setTimeout>|undefined;
@@ -43,8 +49,14 @@ export class PixelCamera {
 
   async snapshot(){
     const slot=await this.latestFrame();
-    const image=await createImageBitmap(slot.image);
-    return {image,id:slot.id,at:slot.at};
+    slot.borrows++;
+    try{
+      const image=await createImageBitmap(slot.image);
+      return {image,id:slot.id,at:slot.at};
+    }finally{
+      slot.borrows--;
+      if(slot.retired&&slot.borrows<=0)slot.image.close();
+    }
   }
 
   async start(){
@@ -100,10 +112,10 @@ export class PixelCamera {
       this.failures=0;
       this.presented=frameId;
       const previous=this.latest;
-      this.latest={image:bitmap,id:frameId,at:capturedAt};
+      this.latest={image:bitmap,id:frameId,at:capturedAt,borrows:0,retired:false};
       this.resolveReady(true);
       this.present({...result,image:bitmap,capturedAt,mediaTime});
-      previous?.image.close();bitmap=null;
+      this.retire(previous);bitmap=null;
     }catch{
       bitmap?.close();
       if(this.active&&++this.failures>=3)this.present(null);
@@ -129,12 +141,12 @@ export class PixelCamera {
       bitmap=await createImageBitmap(new Blob([new Uint8Array(packet,end)],{type:'image/jpeg'}));
       if(!this.active)return true;
       const previous=this.latest;
-      this.latest={image:bitmap,id:result.frameId,at:capturedAt};
+      this.latest={image:bitmap,id:result.frameId,at:capturedAt,borrows:0,retired:false};
       this.presented=result.frameId;
       this.resolveReady(true);
       this.failures=0;
       this.present({...result,image:bitmap,capturedAt,mediaTime:0});
-      previous?.image.close();
+      this.retire(previous);
       bitmap=null;
       return true;
     }catch{
@@ -146,7 +158,7 @@ export class PixelCamera {
   stop(){
     if(!this.active)return;this.active=false;this.controller.abort();this.resolveReady(false);
     if(this.callback)this.video?.cancelVideoFrameCallback(this.callback);
-    cancelAnimationFrame(this.raf);this.encoder?.dispose();this.latest?.image.close();this.latest=null;
+    cancelAnimationFrame(this.raf);this.encoder?.dispose();this.retire(this.latest);this.latest=null;
 
     this.present(null);
   }
