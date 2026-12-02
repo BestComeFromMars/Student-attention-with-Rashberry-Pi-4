@@ -8,7 +8,7 @@ import {createOverlayLayoutState} from './OverlayLabel';
 
 export default function PixelPreview({session,scope,onReady}:{session:ObservationSession;scope:string;onReady?:(ready:boolean)=>void}){
   const canvas=useRef<HTMLCanvasElement>(null),layout=useRef(createOverlayLayoutState());
-  const readyRef=useRef(false),onReadyRef=useRef(onReady);
+  const readyRef=useRef(false),hadGeometryRef=useRef(false),onReadyRef=useRef(onReady);
   onReadyRef.current=onReady;
   const [geometry,setGeometry]=useState<{tracks:StudentTrack[];objects:TrackedObject[]}>({tracks:[],objects:[]});
   useLayoutEffect(()=>{
@@ -17,7 +17,7 @@ export default function PixelPreview({session,scope,onReady}:{session:Observatio
       if(!frame){
         target.style.visibility='hidden';
         if(readyRef.current){readyRef.current=false;onReadyRef.current?.(false);}
-        flushSync(()=>setGeometry({tracks:[],objects:[]}));
+        if(hadGeometryRef.current){hadGeometryRef.current=false;flushSync(()=>setGeometry({tracks:[],objects:[]}));}
         return;
       }
       const context=target.getContext('2d',{alpha:false});if(!context)return;
@@ -26,7 +26,11 @@ export default function PixelPreview({session,scope,onReady}:{session:Observatio
       // A browser cannot paint in the middle of this task: image + SVG commit
       // atomically. There is no interpolation toward an old AI rectangle.
       context.drawImage(frame.image,0,0);
-      flushSync(()=>setGeometry(shown));
+      const hasGeometry=shown.tracks.length>0||shown.objects.length>0;
+      if(hasGeometry||hadGeometryRef.current){
+        hadGeometryRef.current=hasGeometry;
+        flushSync(()=>setGeometry(shown));
+      }
       target.dataset.frameId=String(frame.frameId);
       target.dataset.geometryFrameId=String(frame.frameId);
       target.dataset.mediaTime=String(frame.mediaTime);

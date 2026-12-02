@@ -10,6 +10,31 @@ export interface PiFrame {
   trackingJpeg?: Promise<Buffer>;
 }
 
+/** Fast zero-copy JPEG SOF0/SOF1/SOF2 dimension parser (~0.01 ms vs sharp ~10 ms). */
+function parseJpegSize(jpeg: Buffer): { width: number; height: number } | null {
+  if (jpeg.length < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) return null;
+  let offset = 2;
+  while (offset + 3 < jpeg.length) {
+    if (jpeg[offset] !== 0xff) return null;
+    while (offset < jpeg.length && jpeg[offset] === 0xff) offset++;
+    if (offset >= jpeg.length) return null;
+    const marker = jpeg[offset++];
+    if (marker === 0xd9 || marker === 0xda) return null;
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (offset + 2 > jpeg.length) return null;
+    const length = jpeg.readUInt16BE(offset);
+    if (length < 2 || offset + length > jpeg.length) return null;
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (length < 7) return null;
+      const height = jpeg.readUInt16BE(offset + 3);
+      const width = jpeg.readUInt16BE(offset + 5);
+      return width > 0 && height > 0 ? { width, height } : null;
+    }
+    offset += length;
+  }
+  return null;
+}
+
 export class PiSource {
   private jpeg: Buffer | null = null;
   // Only compressed JPEGs are retained. Geometry and AI refer to the same camera frame.
@@ -22,7 +47,7 @@ export class PiSource {
   private revision = 0;
   private updateSequence = 0;
   private publishedSequence = 0;
-  constructor(private readonly maxRecent = 60) {}
+  constructor(private readonly maxRecent = 90) {}
   status() {
     const fresh = this.jpeg !== null && Date.now() - this.receivedAt < 5000;
     if (!fresh && this.jpeg !== null && Date.now() - this.receivedAt >= 10000 && this.viewers.size === 0) {
@@ -31,26 +56,41 @@ export class PiSource {
     }
     return { online: fresh, width: this.width, height: this.height, receivedAt: this.receivedAt };
   }
-  async update(jpeg: Buffer, decoded = false) {
+  async update(jpeg: Buffer, decoded = false, trackingJpeg?: Buffer) {
     const revision = this.revision;
     const sequence = ++this.updateSequence;
-    const image = sharp(jpeg, { limitInputPixels: 12_000_000, failOn: 'error' });
-    const metadata = await image.metadata();
-    if (metadata.format !== 'jpeg' || !metadata.width || !metadata.height) throw new HttpError(422, 'Ảnh Raspberry Pi phải là JPEG hợp lệ.');
-    // The private RTSP reader has just decoded and encoded these pixels. Avoid
-    // decoding them a second time here; uploads still undergo full validation.
-    if (!decoded) await image.stats();
+    let width: number;
+    let height: number;
+    const fast = decoded ? parseJpegSize(jpeg) : null;
+    if (fast) {
+      width = fast.width;
+      height = fast.height;
+    } else {
+      const image = sharp(jpeg, { limitInputPixels: 12_000_000, failOn: 'error' });
+      const metadata = await image.metadata();
+      if (metadata.format !== 'jpeg' || !metadata.width || !metadata.height) throw new HttpError(422, 'Ảnh Raspberry Pi phải là JPEG hợp lệ.');
+      // The private RTSP reader has just decoded and encoded these pixels. Avoid
+      // decoding them a second time here; uploads still undergo full validation.
+      if (!decoded) await image.stats();
+      width = metadata.width;
+      height = metadata.height;
+    }
     // Validation runs asynchronously. A slower older upload must never replace
     // a newer camera frame that has already reached the video stream.
     if (revision !== this.revision || sequence <= this.publishedSequence) return;
     this.publishedSequence=sequence;
     this.jpeg = jpeg;
-    this.width = metadata.width;
-    this.height = metadata.height;
+    this.width = width;
+    this.height = height;
     // Keep capture timestamps strictly nondecreasing so NTP clock steps never
     // trigger a tracker rejection on the pixel geometry path.
     this.receivedAt = Math.max(this.receivedAt, Date.now());
-    this.recent.set(sequence, {frameId:sequence, jpeg, receivedAt:this.receivedAt});
+    this.recent.set(sequence, {
+      frameId: sequence,
+      jpeg,
+      receivedAt: this.receivedAt,
+      ...(trackingJpeg && trackingJpeg.length >= 4 ? { trackingJpeg: Promise.resolve(trackingJpeg) } : {}),
+    });
     while (this.recent.size > this.maxRecent) this.recent.delete(this.recent.keys().next().value!);
     this.wakeWaiters();
     for (const viewer of this.viewers.keys()) this.writeFrame(viewer);

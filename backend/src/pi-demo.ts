@@ -36,7 +36,7 @@ export class PiDemoController {
   private videoPath: string | null = null;
   private label = '';
   private loop = false;
-  private fps = 15;
+  private fps = 25;
   private child?: ChildProcessWithoutNullStreams;
   private workerEpoch = 0;
   private generation = 0;
@@ -92,7 +92,7 @@ export class PiDemoController {
     const info = await stat(resolved).catch(() => null);
     if (!info?.isFile()) throw new HttpError(404, 'Không tìm thấy tệp video demo.');
 
-    const fps = Number.isFinite(options.fps) ? Math.max(5, Math.min(30, Number(options.fps))) : 15;
+    const fps = Number.isFinite(options.fps) ? Math.max(5, Math.min(30, Number(options.fps))) : 25;
     this.stopReader();
     this.options.onActivate?.();
     this.videoPath = resolved;
@@ -183,7 +183,7 @@ export class PiDemoController {
     });
     this.child = child;
     let buffer = Buffer.alloc(0);
-    let latest: Buffer | null = null;
+    let latest: { frame: Buffer; track?: Buffer } | null = null;
     let updating = false;
     let firstFrame = true;
 
@@ -191,9 +191,9 @@ export class PiDemoController {
       updating = true;
       try {
         while (latest && epoch === this.workerEpoch) {
-          const frame = latest;
+          const item = latest;
           latest = null;
-          await this.source.update(frame, true);
+          await this.source.update(item.frame, true, item.track);
           if (firstFrame && epoch === this.workerEpoch) {
             firstFrame = false;
             this.streaming = true;
@@ -212,15 +212,19 @@ export class PiDemoController {
     child.stdout.on('data', (chunk: Buffer) => {
       if (epoch !== this.workerEpoch) return;
       buffer = Buffer.concat([buffer, chunk]);
-      while (buffer.length >= 4) {
+      while (buffer.length >= 8) {
         const length = buffer.readUInt32BE(0);
-        if (length < 4 || length > 4 * 1024 * 1024) {
+        const trackLength = buffer.readUInt32BE(4);
+        if (length < 4 || length > 4 * 1024 * 1024 || trackLength > 1024 * 1024) {
           this.stopReader();
           return;
         }
-        if (buffer.length < length + 4) break;
-        latest = Buffer.from(buffer.subarray(4, length + 4));
-        buffer = buffer.subarray(length + 4);
+        const total = 8 + length + trackLength;
+        if (buffer.length < total) break;
+        const frame = Buffer.from(buffer.subarray(8, 8 + length));
+        const track = trackLength >= 4 ? Buffer.from(buffer.subarray(8 + length, total)) : undefined;
+        latest = { frame, track };
+        buffer = buffer.subarray(total);
       }
       if (latest && !updating) void drain();
     });
@@ -261,6 +265,7 @@ export class PiDemoController {
       loop: this.loop,
       max_width: 1280,
       max_height: 720,
+      dual: true,
     }) + '\n');
   }
 

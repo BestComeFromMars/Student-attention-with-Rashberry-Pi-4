@@ -93,7 +93,7 @@ const option = (key, fallback) => {
   return Number.isFinite(value) ? value : fallback;
 };
 
-const fps = Math.max(5, Math.min(30, option('--fps', 15)));
+const fps = Math.max(5, Math.min(30, option('--fps', 25)));
 const loop = flags.includes('--loop');
 const objects = flags.includes('--objects');
 const standalone = flags.includes('--standalone');

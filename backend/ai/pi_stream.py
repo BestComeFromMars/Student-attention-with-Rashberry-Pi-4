@@ -14,10 +14,12 @@ os.environ['OPENCV_FFMPEG_LOGLEVEL'] = '-8'
 os.environ['OPENCV_FFMPEG_CAPTURE_OPTIONS'] = 'rtsp_transport;tcp|fflags;nobuffer|flags;low_delay'
 import cv2
 
-JPEG_QUALITY = 84
+JPEG_QUALITY = 78
+TRACK_JPEG_QUALITY = 70
+TRACK_MAX_EDGE = 480
 
 
-def emit_frame(frame, max_width=0, max_height=0):
+def emit_frame(frame, max_width=0, max_height=0, dual=False):
     if max_width > 0 and max_height > 0:
         h, w = frame.shape[:2]
         if w > max_width or h > max_height:
@@ -28,24 +30,46 @@ def emit_frame(frame, max_width=0, max_height=0):
                 interpolation=cv2.INTER_AREA,
             )
     ok, jpeg = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
-    if ok and jpeg.nbytes <= 4 * 1024 * 1024:
+    if not ok or jpeg.nbytes > 4 * 1024 * 1024:
+        return
+    if not dual:
         sys.stdout.buffer.write(struct.pack('>I', jpeg.nbytes))
         sys.stdout.buffer.write(jpeg.tobytes())
         sys.stdout.buffer.flush()
+        return
+    h, w = frame.shape[:2]
+    if max(w, h) > TRACK_MAX_EDGE:
+        scale = TRACK_MAX_EDGE / float(max(w, h))
+        small = cv2.resize(
+            frame,
+            (max(1, round(w * scale)), max(1, round(h * scale))),
+            interpolation=cv2.INTER_LINEAR,
+        )
+    else:
+        small = frame
+    ok_t, track_jpeg = cv2.imencode('.jpg', small, [cv2.IMWRITE_JPEG_QUALITY, TRACK_JPEG_QUALITY])
+    track_bytes = track_jpeg.tobytes() if (ok_t and track_jpeg.nbytes <= 1024 * 1024) else b''
+    sys.stdout.buffer.write(struct.pack('>II', jpeg.nbytes, len(track_bytes)))
+    sys.stdout.buffer.write(jpeg.tobytes())
+    if track_bytes:
+        sys.stdout.buffer.write(track_bytes)
+    sys.stdout.buffer.flush()
 
 
 def run_video(config, stopped):
     video_path = str(config['video'])
-    target_fps = max(1.0, min(30.0, float(config.get('fps', 15))))
+    target_fps = max(5.0, min(30.0, float(config.get('fps', 25))))
     loop_enabled = bool(config.get('loop', False))
     max_width = int(config.get('max_width', 1280))
     max_height = int(config.get('max_height', 720))
+    dual = bool(config.get('dual', False))
 
     capture = cv2.VideoCapture(video_path)
     if not capture.isOpened():
         raise RuntimeError('Demo video unavailable')
     raw_fps = float(capture.get(cv2.CAP_PROP_FPS) or 25.0)
     fallback_fps = raw_fps if 5.0 <= raw_fps <= 60.0 else 25.0
+    throttle_output = target_fps < (fallback_fps - 0.5)
     min_emit_interval = 1.0 / target_fps
 
     start_wall = time.monotonic()
@@ -71,15 +95,14 @@ def run_video(config, stopped):
                 due_in = (start_wall + target_sec) - time.monotonic()
                 if due_in <= 0.002:
                     break
-                stopped.wait(min(due_in, 0.04))
+                stopped.wait(min(due_in, 0.02))
             if stopped.is_set():
                 break
 
             now = time.monotonic()
-            # Throttle output to target_fps (15 FPS, matching Raspberry Pi 4 ffmpeg -vf fps=15).
-            if last_emit_wall >= 0.0 and (now - last_emit_wall) < (min_emit_interval * 0.88):
+            if throttle_output and last_emit_wall >= 0.0 and (now - last_emit_wall) < (min_emit_interval * 0.88):
                 continue
-            emit_frame(grabbed, max_width=max_width, max_height=max_height)
+            emit_frame(grabbed, max_width=max_width, max_height=max_height, dual=dual)
             last_emit_wall = now
     finally:
         capture.release()
@@ -121,6 +144,7 @@ def run_rtsp(config, stopped):
 
     threading.Thread(target=read, daemon=True).start()
     threading.Thread(target=watch_stop, daemon=True).start()
+    dual = bool(config.get('dual', False))
     try:
         while not stopped.is_set():
             with condition:
@@ -131,7 +155,7 @@ def run_rtsp(config, stopped):
             captured, frame = item
             if time.monotonic() - captured > 1.0:
                 continue
-            emit_frame(frame)
+            emit_frame(frame, dual=dual)
     finally:
         stopped.set()
         # read() owns capture; process termination bounds a blocked native read.

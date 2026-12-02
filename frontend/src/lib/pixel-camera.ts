@@ -12,6 +12,9 @@ export class PixelCamera {
   private encoder:FrameEncoder|null=null;
   private active=true;
   private presented=0;
+  private fetchedPi=0;
+  private piDecode:Promise<void>=Promise.resolve();
+  private piDecodePending=0;
   private inFlight=0;
   private failures=0;
 
@@ -125,10 +128,11 @@ export class PixelCamera {
   private async capturePi():Promise<boolean>{
     if(!this.active || this.inFlight)return true;
     this.inFlight++;
-    let bitmap:ImageBitmap|null=null;
     try{
+      if(this.piDecodePending>=2)await this.piDecode;
+      if(!this.active)return true;
       const response=await fetch((await this.endpoint())+'/track/pi',{
-        method:'POST',headers:{'X-Previous-Frame':String(this.presented),'X-Wait-Ms':'400'},
+        method:'POST',headers:{'X-Previous-Frame':String(this.fetchedPi),'X-Wait-Ms':'400'},
         signal:AbortSignal.any([this.controller.signal,AbortSignal.timeout(4000)])});
       if(response.status===204)return true;
       if(!response.ok)throw new Error('Pi geometry unavailable');
@@ -136,23 +140,40 @@ export class PixelCamera {
       const end=4+new DataView(packet).getUint32(0);
       if(end>=packet.byteLength)throw new Error('Incomplete Pi frame');
       const result=JSON.parse(new TextDecoder().decode(new Uint8Array(packet,4,end-4))) as GeometryFrame & {frameAgeMs:number};
-      if(result.discarded || result.frameId<=this.presented)return true;
+      if(result.discarded || result.frameId<=this.fetchedPi)return true;
       const capturedAt=performance.now()-result.frameAgeMs;
-      bitmap=await createImageBitmap(new Blob([new Uint8Array(packet,end)],{type:'image/jpeg'}));
-      if(!this.active)return true;
-      const previous=this.latest;
-      this.latest={image:bitmap,id:result.frameId,at:capturedAt,borrows:0,retired:false};
-      this.presented=result.frameId;
-      this.resolveReady(true);
+      const isFirst=!this.latest;
+      this.fetchedPi=result.frameId;
       this.failures=0;
-      this.present({...result,image:bitmap,capturedAt,mediaTime:0});
-      this.retire(previous);
-      bitmap=null;
+      const jpegSlice=new Uint8Array(packet,end);
+      this.piDecodePending++;
+      const task=this.piDecode.then(async()=>{
+        let bitmap:ImageBitmap|null=null;
+        try{
+          if(!this.active||result.frameId<=this.presented)return;
+          bitmap=await createImageBitmap(new Blob([jpegSlice],{type:'image/jpeg'}));
+          if(!this.active||result.frameId<=this.presented)return;
+          const previous=this.latest;
+          this.latest={image:bitmap,id:result.frameId,at:capturedAt,borrows:0,retired:false};
+          this.presented=result.frameId;
+          this.resolveReady(true);
+          this.present({...result,image:bitmap,capturedAt,mediaTime:0});
+          this.retire(previous);
+          bitmap=null;
+        }catch{
+          if(this.active && ++this.failures>=3)this.present(null);
+        }finally{
+          bitmap?.close();
+          this.piDecodePending--;
+        }
+      });
+      this.piDecode=task;
+      if(isFirst)await task;
       return true;
     }catch{
       if(this.active && ++this.failures>=3)this.present(null);
       return false;
-    }finally{bitmap?.close();this.inFlight--;}
+    }finally{this.inFlight--;}
   }
 
   stop(){

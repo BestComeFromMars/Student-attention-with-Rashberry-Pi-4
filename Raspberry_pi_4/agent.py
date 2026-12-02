@@ -16,13 +16,13 @@ class Camera:
         self.lock = threading.RLock()
         self.clock, self.popen = clock, popen
         try:
-            self.fps = max(5,min(30,int(os.environ.get('CAMERA_FPS','15'))))
+            self.fps = max(15,min(30,int(os.environ.get('CAMERA_FPS','25'))))
         except ValueError:
-            self.fps = 15
+            self.fps = 25
         try:
-            self.input_fps = max(self.fps,min(30,int(os.environ.get('CAMERA_INPUT_FPS','25'))))
+            self.input_fps = max(self.fps,min(30,int(os.environ.get('CAMERA_INPUT_FPS','30'))))
         except ValueError:
-            self.input_fps = max(25,self.fps)
+            self.input_fps = max(30,self.fps)
         self.poweroff = poweroff or self.schedule_poweroff
         self.state_file = Path(state_file) if state_file else None
         self.desired = False
@@ -69,20 +69,22 @@ class Camera:
         return configured
 
     def command(self):
-        return ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-nostdin',
-                # Bound MJPEG decode/conversion workers instead of waking all CPU
-                # cores. H.264 encoding stays on the Pi hardware at the same quality.
-                '-filter_threads', '1', '-thread_queue_size', '4', '-threads:v', '1',
-                '-f', 'v4l2', '-input_format', 'mjpeg',
-                '-video_size', '1280x720', '-framerate', str(self.input_fps), '-i',
-                self.resolve_device(), '-an', '-threads', '1',
-                # This webcam offers 25/30 FPS only. Drop frames before the
-                # color conversion/hardware encoder, preserving all face pixels.
-                '-vf', 'fps='+str(self.fps),
-                '-pix_fmt', 'yuv420p', '-progress', 'pipe:1', '-stats_period', '1',
-                '-c:v', 'h264_v4l2m2m', '-b:v', '4000000', '-g', str(max(5,self.fps//2)), '-bf', '0',
-                '-profile:v', '66', '-f', 'rtsp', '-rtsp_transport', 'tcp',
-                'rtsp://127.0.0.1:8554/camera']
+        cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'warning', '-nostdin',
+               # Use 2 threads for MJPEG->YUV420p at 25-30 FPS while H.264
+               # encoding stays on the Pi 4 hardware encoder (h264_v4l2m2m).
+               '-filter_threads', '2', '-thread_queue_size', '16', '-threads:v', '2',
+               '-f', 'v4l2', '-input_format', 'mjpeg',
+               '-video_size', '1280x720', '-framerate', str(self.input_fps), '-i',
+               self.resolve_device(), '-an', '-threads', '2']
+        if self.fps < self.input_fps:
+            cmd.extend(['-vf', 'fps=' + str(self.fps)])
+        cmd.extend([
+            '-pix_fmt', 'yuv420p', '-progress', 'pipe:1', '-stats_period', '1',
+            '-c:v', 'h264_v4l2m2m', '-b:v', '4500000', '-g', str(max(10, self.fps)), '-bf', '0',
+            '-profile:v', '66', '-f', 'rtsp', '-rtsp_transport', 'tcp',
+            'rtsp://127.0.0.1:8554/camera',
+        ])
+        return cmd
 
     def heartbeat(self, ready):
         with self.lock:
