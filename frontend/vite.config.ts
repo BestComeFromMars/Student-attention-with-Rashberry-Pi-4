@@ -1,6 +1,6 @@
-import { defineConfig, loadEnv } from 'vite';
+import { defineConfig, loadEnv, type ProxyOptions } from 'vite';
 import react from '@vitejs/plugin-react';
-import { backendHealth } from './dev/backend-health.ts';
+import { backendHealth, resolveBackendTarget } from './dev/backend-health.ts';
 import { viteCacheDirectory } from './dev/cache-directory.ts';
 import { cameraLifecycle } from './dev/camera-lifecycle.ts';
 
@@ -10,13 +10,14 @@ const cacheDir = viteCacheDirectory(import.meta.url);
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
-  const backend = env.BACKEND_URL || 'http://127.0.0.1:3001';
+  const getBackend = () => resolveBackendTarget(env.BACKEND_URL);
+  const apiProxy: ProxyOptions = { target: getBackend(), changeOrigin: true, proxyTimeout: 90000 };
   return {
-  cacheDir,
-  plugins: [react(), backendHealth(backend), cameraLifecycle()],
-  server: {
-    proxy: { '/api': { target: backend, changeOrigin: true, proxyTimeout: 90000 } },
-  },
-  build: { chunkSizeWarningLimit: 1500 },
+    cacheDir,
+    plugins: [react(), backendHealth(getBackend, apiProxy), cameraLifecycle()],
+    server: {
+      proxy: { '/api': apiProxy },
+    },
+    build: { chunkSizeWarningLimit: 1500 },
   };
 });
