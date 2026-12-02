@@ -46,6 +46,49 @@ export async function findFreePort(preferred, host = '0.0.0.0', tries = 10) {
   }
   throw new Error(`Không tìm được cổng trống từ ${preferred} đến ${preferred + tries - 1}.`);
 }
+export async function reclaimPort(port, host = '0.0.0.0') {
+  try { await ensurePort(port, host); return true; } catch { /* Port is occupied. */ }
+  const pids = new Set();
+  if (process.platform === 'win32') {
+    try {
+      const { stdout } = await promisify(execFile)('netstat.exe', ['-ano', '-p', 'tcp'], { windowsHide: true, timeout: 4000 });
+      for (const raw of stdout.split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line || !/\bLISTENING\b/i.test(line)) continue;
+        const parts = line.split(/\s+/);
+        const local = parts[1] ?? '';
+        const pid = Number(parts[parts.length - 1]);
+        if (local.endsWith(':' + port) && Number.isInteger(pid) && pid > 4 && pid !== process.pid && pid !== process.ppid) {
+          pids.add(pid);
+        }
+      }
+    } catch {}
+  } else {
+    try {
+      const { stdout } = await promisify(execFile)('lsof', ['-ti', `tcp:${port}`, '-sTCP:LISTEN'], { timeout: 4000 });
+      for (const line of stdout.split(/\r?\n/)) {
+        const pid = Number(line.trim());
+        if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && pid !== process.ppid) pids.add(pid);
+      }
+    } catch {}
+  }
+  if (!pids.size) return false;
+  console.log(`HỆ THỐNG: Cổng ${port} đang bị tiến trình khác chiếm (PID ${[...pids].join(', ')}); tự động dừng để khởi chạy sạch.`);
+  await Promise.all([...pids].map(async pid => {
+    try {
+      if (process.platform === 'win32') {
+        await promisify(execFile)('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 4000 });
+      } else {
+        process.kill(pid, 'SIGKILL');
+      }
+    } catch {}
+  }));
+  for (let attempt = 0; attempt < 25; attempt++) {
+    try { await ensurePort(port, host); return true; } catch {}
+    await new Promise(resolveWait => setTimeout(resolveWait, 100));
+  }
+  return false;
+}
 export async function run(command, args, options = {}) {
   const { onChild, ...spawnOptions } = options;
   return new Promise((yes, no) => {

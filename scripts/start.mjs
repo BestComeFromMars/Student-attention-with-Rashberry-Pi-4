@@ -2,7 +2,7 @@ import { spawn, execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { parseEnv } from 'node:util';
-import { root, exists, checkNode, ensurePort, findFreePort, run } from './runtime.mjs';
+import { root, exists, checkNode, ensurePort, findFreePort, reclaimPort, run } from './runtime.mjs';
 
 const children = new Set();
 let stopping = false;
@@ -56,10 +56,12 @@ try {
   try { config = parseEnv(await readFile(resolve(root, 'backend/.env'), 'utf8')); } catch {}
   const preferredPort = Number(process.env.PORT || config.PORT || 3001);
   const host = process.env.HOST || config.HOST || '0.0.0.0';
+  await reclaimPort(preferredPort, host);
   const port = process.env.PORT ? (await ensurePort(preferredPort, host), preferredPort) : await findFreePort(preferredPort, host);
   if (port !== preferredPort) {
-    console.log(`HỆ THỐNG: Cổng ${preferredPort} đang được ứng dụng khác sử dụng; tự động chuyển Backend sang cổng ${port}.`);
+    console.log(`HỆ THỐNG: Không thể giải phóng cổng ${preferredPort}; tự động chuyển Backend sang cổng ${port}.`);
   }
+  await reclaimPort(3000, 'localhost');
   await ensurePort(3000, 'localhost');
   console.log('HỆ THỐNG: Kiểm tra mô hình và build backend; web/backend sẽ chạy trong cùng terminal.');
   await run(process.execPath, [resolve(root, 'backend/scripts/setup-ai.mjs')], phaseOptions);

@@ -1,8 +1,10 @@
 import { fileURLToPath } from 'node:url';
+import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { promisify } from 'node:util';
 import { createApp } from './app.js';
 import { createClassroomRuntime } from './inference.js';
 import { PiSource } from './pi-source.js';
@@ -12,6 +14,7 @@ import { Sessions } from './sessions.js';
 import { log } from './logger.js';
 import {HistoryStore} from './history-store.js';
 
+const execFileAsync = promisify(execFile);
 const configuredPort = Number(process.env.PORT ?? 3001);
 if (!Number.isInteger(configuredPort) || configuredPort < 1 || configuredPort > 65535) throw new Error('PORT phải nằm trong khoảng 1–65535.');
 const host = process.env.HOST ?? '0.0.0.0';
@@ -24,12 +27,60 @@ function portFreeOnLoopback(candidate: number): Promise<boolean> {
     probe.listen({ port: candidate, host: '127.0.0.1', exclusive: true }, () => probe.close(() => resolveFree(true)));
   });
 }
+async function listListeningPids(port: number): Promise<number[]> {
+  const pids = new Set<number>();
+  if (process.platform === 'win32') {
+    try {
+      const { stdout } = await execFileAsync('netstat.exe', ['-ano', '-p', 'tcp'], { windowsHide: true, timeout: 4000 });
+      for (const raw of stdout.split(/\r?\n/)) {
+        const line = raw.trim();
+        if (!line || !/\bLISTENING\b/i.test(line)) continue;
+        const parts = line.split(/\s+/);
+        if (parts.length < 5) continue;
+        const local = parts[1] ?? '';
+        const pid = Number(parts[parts.length - 1]);
+        if (local.endsWith(':' + port) && Number.isInteger(pid) && pid > 4 && pid !== process.pid && pid !== process.ppid) {
+          pids.add(pid);
+        }
+      }
+    } catch { /* Ignore netstat errors and fall back. */ }
+  } else {
+    try {
+      const { stdout } = await execFileAsync('lsof', ['-ti', `tcp:${port}`, '-sTCP:LISTEN'], { timeout: 4000 });
+      for (const line of stdout.split(/\r?\n/)) {
+        const pid = Number(line.trim());
+        if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && pid !== process.ppid) pids.add(pid);
+      }
+    } catch { /* Ignore lsof errors. */ }
+  }
+  return [...pids];
+}
+async function reclaimPort(port: number): Promise<boolean> {
+  if (await portFreeOnLoopback(port)) return true;
+  const pids = await listListeningPids(port);
+  if (!pids.length) return false;
+  log('HỆ THỐNG', `Cổng ${port} đang bị tiến trình khác chiếm (PID ${pids.join(', ')}); tự động dừng tiến trình chiếm cổng để frontend kết nối đúng backend.`, 'warn');
+  await Promise.all(pids.map(async pid => {
+    try {
+      if (process.platform === 'win32') {
+        await execFileAsync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 4000 });
+      } else {
+        process.kill(pid, 'SIGKILL');
+      }
+    } catch { /* Process may have exited or require elevated rights. */ }
+  }));
+  for (let attempt = 0; attempt < 25; attempt++) {
+    if (await portFreeOnLoopback(port)) return true;
+    await new Promise(resolveWait => setTimeout(resolveWait, 100));
+  }
+  return false;
+}
 async function selectListenPort(preferred: number): Promise<number> {
-  if (await portFreeOnLoopback(preferred)) return preferred;
+  if (await reclaimPort(preferred)) return preferred;
   for (let offset = 1; offset < 10; offset++) {
     const candidate = preferred + offset;
     if (candidate <= 65535 && await portFreeOnLoopback(candidate)) {
-      log('HỆ THỐNG', `Cổng ${preferred} đang bị ứng dụng khác chiếm trên 127.0.0.1; chuyển Backend sang cổng ${candidate}.`, 'warn');
+      log('HỆ THỐNG', `Không thể giải phóng cổng ${preferred}; chuyển Backend sang cổng ${candidate}.`, 'warn');
       return candidate;
     }
   }
