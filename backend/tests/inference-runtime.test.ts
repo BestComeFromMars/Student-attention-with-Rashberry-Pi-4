@@ -82,4 +82,25 @@ describe('production inference runtime camera bridge',()=>{
     await expect(runtime.trackFrame(Buffer.alloc(4),{sessionId:'camera',frameId:1})).rejects.toBe(failure);
     await runtime.close();
   });
+
+  it('automatically restarts the AI engine if the worker dies unexpectedly', async () => {
+    vi.useFakeTimers();
+    try {
+      let alive = true;
+      const first: InferenceEngine = { get ready() { return alive; }, detect: async () => [], close: vi.fn(async () => {}) };
+      const second: InferenceEngine = { ready: true, detect: async () => [], close: vi.fn(async () => {}) };
+      const factory = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+      const runtime = new InferenceRuntime(factory);
+      await runtime.start();
+      expect(runtime.ready).toBe(true);
+      alive = false;
+      expect(runtime.ready).toBe(false);
+      await vi.advanceTimersByTimeAsync(1600);
+      expect(factory).toHaveBeenCalledTimes(2);
+      expect(runtime.ready).toBe(true);
+      await runtime.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

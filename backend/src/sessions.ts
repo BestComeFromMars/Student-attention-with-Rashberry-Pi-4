@@ -20,7 +20,7 @@ export class Sessions {
     this.sessions.set(id, { tracker: new StudentTracker(), attention: new AttentionEvaluator(settings), objects:[], lastUsed: now, busy: false,engineId:id,settings,presentation:new BoxPresentation() });
     return id;
   }
-  sweepIdle(now = this.now(), engine?: InferenceEngine, maxIdleMs = 5 * 60 * 1000) {
+  sweepIdle(now = this.now(), engine?: InferenceEngine, maxIdleMs = 30 * 60 * 1000) {
     for (const [id, session] of this.sessions) {
       if (!session.busy && now - session.lastUsed > maxIdleMs) {
         this.sessions.delete(id);

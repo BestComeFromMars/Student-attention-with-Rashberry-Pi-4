@@ -163,6 +163,10 @@ export class ObservationSession {
   private frameFailures=0;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private videoFrameWait:{video:HTMLVideoElement;id:number}|null=null;
+  private videoFrameFallback: ReturnType<typeof setTimeout> | null = null;
+  private detectionWanted = false;
+  private recoveryTimer: ReturnType<typeof setTimeout> | null = null;
+  private piPollFailures = 0;
   private samples: number[] = [];
   private disposed = false;
   private cancelPreview: (() => void) | null = null;
@@ -574,6 +578,9 @@ export class ObservationSession {
     const stopPi = !wasPlayback && this.state.selectedDevice === PI_DEVICE && (this.piRequested || this.state.camera !== 'off');
     this.piRequested = false;
     this.piDetectionWanted = false;
+    this.detectionWanted = false;
+    this.piPollFailures = 0;
+    this.clearRecovery();
     clearTimeout(this.piTimer);
     ++this.cameraEpoch;
     this.invalidate();
@@ -676,6 +683,7 @@ export class ObservationSession {
       const source: PiStatus = await response.json();
       if (typeof source.online !== 'boolean' || typeof source.bootId !== 'string') throw new Error();
       if (request !== this.cameraEpoch || !this.piRequested || this.disposed) return;
+      this.piPollFailures = 0;
       const previous = this.state.pi;
       if (previous?.bootId && source.bootId && source.bootId !== previous.bootId) {
         this.stopCamera(false);
@@ -807,6 +815,8 @@ export class ObservationSession {
       return;
     }
     if (this.state.selectedDevice === PI_DEVICE) this.piDetectionWanted = true;
+    this.detectionWanted = true;
+    this.clearRecovery();
     const epoch = this.invalidate();
     this.publish({ detection: 'loading', error: null, fps: 0,inferenceMs:undefined,resultFrameAt:undefined });
     const cameraEpoch = this.cameraEpoch;
@@ -834,26 +844,55 @@ export class ObservationSession {
       void this.step(epoch);
     } catch {
       if (this.detectorPromise === pending) this.detectorPromise = null;
-      if (this.isCurrent(epoch)) this.publish({
-        detection: 'paused',
-        error: 'Không thể kết nối mô hình AI. Kiểm tra backend đang chạy bằng npm start rồi thử lại.',
-      });
+      if (this.isCurrent(epoch)) {
+        this.publish({
+          detection: 'paused',
+          error: 'Không thể kết nối mô hình AI. Hệ thống sẽ tự kết nối lại khi backend sẵn sàng.',
+        });
+        this.scheduleRecovery(2000);
+      }
     }
   }
 
+  private clearRecovery() {
+    if (this.recoveryTimer !== null) {
+      clearTimeout(this.recoveryTimer);
+      this.recoveryTimer = null;
+    }
+  }
+
+  private scheduleRecovery(delayMs = 1500) {
+    this.clearRecovery();
+    if (this.disposed || !this.detectionWanted || this.state.camera !== 'on' || this.state.playback) return;
+    const cameraEpoch = this.cameraEpoch;
+    this.recoveryTimer = setTimeout(() => {
+      this.recoveryTimer = null;
+      if (this.disposed || !this.detectionWanted || cameraEpoch !== this.cameraEpoch) return;
+      if (this.state.camera === 'on' && this.state.detection === 'paused') {
+        void this.startDetection();
+      }
+    }, delayMs);
+  }
+
+  private pauseInternal() {
+    this.clearResultFrame();
+    this.portraitEncoder?.dispose();
+    this.portraitEncoder = null;
+    this.invalidate();
+    this.publish({ detection: this.state.camera === 'on' ? 'paused' : 'idle', fps: 0, tracks: [],objects:[],memory:undefined,frameReady:false,retrying:false });
+  }
+
   pauseDetection() {
+    this.detectionWanted = false;
+    this.clearRecovery();
     if (this.state.playback) {
       this.video?.pause();
       this.invalidate();
       this.publish({ detection: 'paused' });
       return;
     }
-    this.clearResultFrame();
-    this.portraitEncoder?.dispose();
-    this.portraitEncoder = null;
     this.piDetectionWanted = false;
-    this.invalidate();
-    this.publish({ detection: this.state.camera === 'on' ? 'paused' : 'idle', fps: 0, tracks: [],objects:[],memory:undefined,frameReady:false,retrying:false });
+    this.pauseInternal();
   }
 
   reset() {
@@ -899,6 +938,8 @@ export class ObservationSession {
     this.frameFailures=0;
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
+    if (this.videoFrameFallback !== null) clearTimeout(this.videoFrameFallback);
+    this.videoFrameFallback = null;
     if(this.videoFrameWait){this.videoFrameWait.video.cancelVideoFrameCallback(this.videoFrameWait.id);this.videoFrameWait=null;}
     return ++this.epoch;
   }
@@ -957,7 +998,7 @@ export class ObservationSession {
       if (this.isCurrent(epoch)) {
         const frameStatus=error instanceof Error&&'status' in error?error.status:undefined;
         const maxRetries = piSource ? 4 : 2;
-        if([408,422,429,500].includes(Number(frameStatus))&&++this.frameFailures<=maxRetries){
+        if([408,409,422,429,500].includes(Number(frameStatus))&&++this.frameFailures<=maxRetries){
           // A failed request has no new AI decision. Keep the last overlay
           // while retrying; camera playback remains independent throughout.
           this.publish({retrying:true,fps:0});
@@ -965,11 +1006,13 @@ export class ObservationSession {
           return;
         }
         const wanted = this.piDetectionWanted;
-        this.pauseDetection();
+        const keepRunning = this.detectionWanted;
+        this.pauseInternal();
         const status=error instanceof Error&&'status' in error?error.status:undefined;
         const expired=status===404||status===410;
         const disconnected = error instanceof TypeError || status === 502 || status === 503 || status === 504;
         if (piSource && (expired || disconnected)) this.piDetectionWanted = wanted;
+        this.detectionWanted = keepRunning;
         if (expired || disconnected) {
           this.detector?.dispose();
           this.detector = null;
@@ -978,9 +1021,10 @@ export class ObservationSession {
           this.newCaptures();
         }
         this.publish({ retrying:false,...(expired || disconnected ? { tracks: [],captures:[],objects:[] } : {}),
-          error: expired ? 'Phiên backend đã kết thúc. Bấm Tiếp tục nhận diện để tạo phiên mới.'
-            : disconnected ? 'Mất kết nối backend. Camera vẫn bật; bấm Tiếp tục nhận diện khi backend sẵn sàng.'
-            : error instanceof Error ? error.message : 'Nhận diện bị gián đoạn. Kiểm tra backend rồi bấm Tiếp tục nhận diện.' });
+          error: expired ? 'Phiên backend đã làm mới; đang tự động tiếp tục nhận diện…'
+            : disconnected ? 'Tạm mất kết nối backend. Camera vẫn bật; hệ thống đang tự động kết nối lại…'
+            : error instanceof Error ? error.message : 'Nhận diện bị gián đoạn tạm thời; đang tự động tiếp tục…' });
+        this.scheduleRecovery(1500);
       }
     } finally {
       if (this.inference === request) this.inference = null;
@@ -993,11 +1037,22 @@ export class ObservationSession {
       this.timer=setTimeout(()=>{
         this.timer=null;
         if(!this.isCurrent(epoch))return;
-        if(!piSource && video && typeof video.requestVideoFrameCallback==='function' && video.currentTime===videoTime){
-          this.videoFrameWait={video,id:video.requestVideoFrameCallback(()=>{
-            this.videoFrameWait=null;
-            if(this.isCurrent(epoch))void this.step(epoch);
-          })};
+        const hidden = typeof document !== 'undefined' && document.hidden;
+        if(!piSource && !hidden && video && typeof video.requestVideoFrameCallback==='function' && video.currentTime===videoTime){
+          let resumed = false;
+          const resume = () => {
+            if (resumed) return;
+            resumed = true;
+            if (this.videoFrameFallback !== null) { clearTimeout(this.videoFrameFallback); this.videoFrameFallback = null; }
+            if (this.videoFrameWait) {
+              this.videoFrameWait.video.cancelVideoFrameCallback(this.videoFrameWait.id);
+              this.videoFrameWait = null;
+            }
+            if (this.isCurrent(epoch)) void this.step(epoch);
+          };
+          this.videoFrameWait={video,id:video.requestVideoFrameCallback(resume)};
+          // Safety guard: never hang forever if the browser tab becomes hidden or a driver stalls rVFC.
+          this.videoFrameFallback = setTimeout(resume, 400);
         }else void this.step(epoch);
       },delay);
     }

@@ -2,13 +2,14 @@ import { createServer, request as httpRequest } from 'node:http';
 import { createRequire } from 'node:module';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { readFile, stat } from 'node:fs/promises';
-import { basename, resolve } from 'node:path';
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 import { loadEnvFile } from 'node:process';
 import { parseEnv } from 'node:util';
 import { localAIEnv } from '../backend/local-ai-env.mjs';
+import { findFreePort, reclaimPort } from './runtime.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const backend = resolve(root, 'backend');
@@ -276,6 +277,8 @@ async function createFrontendBridgeServer(backendOrigin) {
   });
   bridgeApp.use(express.static(resolve(root, 'frontend/dist')));
   const bridgeServer = createServer(bridgeApp);
+  bridgeServer.keepAliveTimeout = 65_000;
+  bridgeServer.headersTimeout = 66_000;
   await new Promise((ok, fail) => { bridgeServer.once('error', fail); bridgeServer.listen(0, '127.0.0.1', ok); });
   return bridgeServer;
 }
@@ -365,14 +368,17 @@ async function buildWorkspace(name) {
   });
 }
 
-// Prefer attaching directly into an already-running backend (`npm start` or `cd backend && npm start`)
-// so `./model run` uses the exact live web + Raspberry Pi 4 backend session without spawning a 2nd AI engine.
-if (!desktop && !standalone && !remote && ramMb === null) {
+// Always attach directly into an already-running backend (`npm start` or `cd backend && npm start`)
+// so `./model run`, Web Frontend, and Raspberry Pi 4 always share ONE single backend process.
+if (!desktop && !standalone && !remote) {
   const running = await detectRunningBackend();
   if (running) {
+    if (ramMb !== null) {
+      console.log(`MODEL: Dang noi vao 1 backend duy nhat dang chay (${running.backendOrigin}); them --standalone neu muon thu profile RAM rieng.`);
+    }
     const attached = await attachToRunningBackend(running);
     if (attached) process.exit(0);
-    console.warn('MODEL: Backend dang chay la phien ban cu (chua co /api/pi/demo/start); chuyen sang che do doc lap.');
+    console.warn('MODEL: Backend dang chay la phien ban cu (chua co /api/pi/demo/start); chuyen sang che do khoi dong backend moi.');
   }
 }
 
@@ -388,10 +394,11 @@ if (ramMb !== null) {
 const env = await localAIEnv(backend);
 for (const key of ['TEMP', 'TMP', 'TMPDIR']) process.env[key] = env.TEMP;
 
-const [{ createClassroomRuntime }, { createApp }, { PiSource }, { PiDemoController }] = await Promise.all([
+const [{ createClassroomRuntime }, { createApp }, { PiSource }, { PiController }, { PiDemoController }] = await Promise.all([
   import('../backend/dist/inference.js'),
   import('../backend/dist/app.js'),
   import('../backend/dist/pi-source.js'),
+  import('../backend/dist/pi-controller.js'),
   import('../backend/dist/pi-demo.js'),
 ]);
 
@@ -411,23 +418,37 @@ const requireBackend = createRequire(resolve(backend, 'package.json'));
 const express = requireBackend('express');
 const { HistoryStore } = await import('../backend/dist/history-store.js');
 const { Sessions } = await import('../backend/dist/sessions.js');
-const history = new HistoryStore(resolve(root, '.runtime/model-history'));
+const isolated = standalone || smoke > 0;
+const runtimeStateFile = resolve(root, '.runtime/backend.json');
+const history = new HistoryStore(isolated ? resolve(root, '.runtime/model-history') : resolve(root, 'uploads/detection-history'));
 const sessions = new Sessions();
 const pi = new PiSource();
-const piDemo = new PiDemoController(pi, { ready: () => engine.ready });
+const piController = !isolated && process.env.PI_CONTROL_URL ? new PiController(pi, {
+  url: process.env.PI_CONTROL_URL, token: process.env.PI_TOKEN ?? '',
+  rtspUrl: process.env.PI_RTSP_URL ?? '', ready: () => engine.ready,
+}) : undefined;
+const piDemo = new PiDemoController(pi, {
+  ready: () => engine.ready,
+  onActivate: () => piController?.suspend(),
+  onDeactivate: () => piController?.resume(),
+});
 const app = express();
 const server = createServer(app);
-let preview, closing = false;
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+server.requestTimeout = 120_000;
+let preview, closing = false, wroteRuntimeState = false;
 async function cleanup() {
   if (closing) return;
   closing = true;
   await activeBrowser?.close().catch(() => {});
   preview?.kill();
+  if (wroteRuntimeState) await rm(runtimeStateFile, { force: true }).catch(() => {});
   sessions.close(engine);
   pi.close();
   server.closeAllConnections();
   await new Promise(done => server.close(done));
-  await Promise.all([piDemo.close(), engine.close(), history.close()]);
+  await Promise.all([piDemo.close(), piController?.close(), engine.close(), history.close()]);
 }
 for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => { void cleanup(); });
 
@@ -451,9 +472,38 @@ try {
     }
     app.use(express.static(resolve(root, 'frontend/dist')));
   }
-  app.use(createApp({ engine, pi, sessions, piDemo, history }));
-  await new Promise((ok, fail) => { server.once('error', fail); server.listen(0, '127.0.0.1', ok); });
-  const origin = 'http://127.0.0.1:' + server.address().port;
+  app.use(createApp({ engine, pi, sessions, piToken: isolated ? undefined : process.env.PI_TOKEN, piController, piDemo, history }));
+  let listenPort = 0;
+  let listenHost = '127.0.0.1';
+  if (!isolated) {
+    const preferredPort = Number(process.env.PORT || 3001);
+    listenHost = process.env.HOST || '0.0.0.0';
+    await reclaimPort(preferredPort, listenHost);
+    listenPort = await findFreePort(preferredPort, listenHost);
+  }
+  await new Promise((ok, fail) => { server.once('error', fail); server.listen(listenPort, listenHost, ok); });
+  const boundPort = server.address().port;
+  if (!isolated) {
+    await mkdir(dirname(runtimeStateFile), { recursive: true });
+    await writeFile(runtimeStateFile, JSON.stringify({
+      pid: process.pid,
+      port: boundPort,
+      origin: `http://127.0.0.1:${boundPort}`,
+      startedAt: Date.now(),
+    }));
+    wroteRuntimeState = true;
+    piController?.start();
+    console.log(`MODEL: Khoi chay 1 backend duy nhat tai http://localhost:${boundPort} (dung chung cho Web, ./model run va Raspberry Pi 4).`);
+  }
+  const origin = 'http://127.0.0.1:' + boundPort;
+  let uiOrigin = origin;
+  if (!isolated && !desktop) {
+    try {
+      const webCheck = await fetch('http://localhost:3000/api/health', { signal: AbortSignal.timeout(1200) });
+      const webHealth = webCheck.ok ? await webCheck.json().catch(() => null) : null;
+      if (webHealth?.detector === 'classroom') uiOrigin = 'http://localhost:3000';
+    } catch {}
+  }
   if (desktop) {
     if (remote) throw new Error('Desktop preview requires a local video file.');
     preview = spawn(resolve(backend, '.venv', process.platform === 'win32' ? 'Scripts/python.exe' : 'bin/python'), [
@@ -475,7 +525,7 @@ try {
       label: basename(videoPath),
       autoStart: noBrowser,
     });
-    const url = new URL(origin);
+    const url = new URL(uiOrigin);
     url.searchParams.set('piDemo', '1');
     if (objects) url.searchParams.set('objects', '1');
     if (noBrowser) {

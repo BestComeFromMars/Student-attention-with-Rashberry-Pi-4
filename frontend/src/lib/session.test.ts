@@ -444,6 +444,28 @@ describe('inference lifecycle', () => {
     expect(session.getSnapshot().error).toBeNull();
     expect(session.getSnapshot().detection).toBe('running');
   });
+  it('automatically recovers and continues scanning after a backend hiccup without user click until user pauses', async () => {
+    const oldDetector = {
+      detect: vi.fn().mockResolvedValueOnce([observation]).mockRejectedValueOnce(new TypeError('Failed to fetch')),
+      dispose: vi.fn(),
+    };
+    const freshDetector = { detect: vi.fn().mockResolvedValue([observation]), dispose: vi.fn() };
+    const factory = vi.fn().mockResolvedValueOnce(oldDetector).mockResolvedValueOnce(freshDetector);
+    const { session } = setup({ createDetector: factory });
+    await session.startCamera();
+    await session.startDetection();
+    await vi.advanceTimersByTimeAsync(90);
+    expect(session.getSnapshot().detection).toBe('paused');
+    // Without clicking Resume, automatic recovery kicks in and resumes continuous detection.
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(factory).toHaveBeenCalledTimes(2);
+    expect(session.getSnapshot()).toMatchObject({ camera: 'on', detection: 'running', error: null });
+    expect(freshDetector.detect).toHaveBeenCalled();
+    // Explicit user pause stops auto-recovery cleanly.
+    session.pauseDetection();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(session.getSnapshot().detection).toBe('paused');
+  });
   it('limits AI to twelve requests per second and pauses independently of camera', async () => {
     const { session, detector, track } = setup();
     await session.startCamera();

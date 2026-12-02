@@ -353,7 +353,7 @@ def main():
 
                 swept = False
                 for key in list(sessions):
-                    if at - sessions[key]["seen"] > 120000:
+                    if at - sessions[key]["seen"] > 1800000:
                         sessions[key]["geometry"].close()
                         sessions[key]['objects'].close()
                         sessions[key]['persons'].close()
